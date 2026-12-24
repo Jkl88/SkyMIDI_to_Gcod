@@ -1,11 +1,14 @@
 """MIDI -> G-code для Flashforge Adventurer 5M с прошивкой Z-Mod (Klipper).
 
-Схема голосов. Все ноты файла делятся на три равные по количеству группы
-(низкие, средние, высокие), границы берутся из самого файла, а не из заданной ноты:
-  Z - стол: самая низкая нота из низкой группы;
-  B - средний голос: мотор B (CoreXY: X-Y), самая высокая нота из средней группы;
-  A - верхний голос: мотор A (CoreXY: X+Y), самая высокая нота из высокой группы.
+Схема осей зависит от количества звучащих в этот момент нот:
+  1 нота  - только ось X;
+  2 ноты  - X (более высокая) и Y (более низкая);
+  3+ ноты - X (самая высокая), Y (средняя по высоте), Z (самая низкая).
 Движение по X/Y колеблется вокруг центра стола (center_x, center_y).
+Моторы: A = X+Y, B = X-Y (CoreXY). Лимит скорости моторов делится между
+осями X и Y, которые звучат одновременно, чтобы сумма не превысила лимит.
+Границы низких/средних/высоких нот берутся из распределения нот файла
+(для журнала).
 
 Каждый голос - треугольная вибрация мотора вокруг центра стола. Частота
 вибрации равна частоте ноты. Размах колебания задан в Config. Если скорость
@@ -20,7 +23,7 @@ from typing import Dict, List, Optional, Tuple
 
 import mido
 
-VOICES = ("Z", "A", "B")
+VOICES = ("X", "Y", "Z")
 Point = Tuple[float, float, float, float]  # (время с, x, y, z)
 
 
@@ -128,52 +131,41 @@ def note_bands(pitches: List[int]) -> Tuple[int, int]:
     return low_max, max(low_max, mid_max)
 
 
-def assign_voices(sounding: List[int], bands: Tuple[int, int]) -> Dict[str, int]:
-    """Распределяет звучащие ноты по голосам по группам.
+def assign_voices(sounding: List[int]) -> Dict[str, int]:
+    """Распределяет звучащие ноты по осям в зависимости от их количества.
 
-    Z: самая низкая нота из низкой группы.
-    B: самая высокая нота из средней группы.
-    A: самая высокая нота из высокой группы.
-    Пустая группа - голос молчит.
+    1 нота: X. 2 ноты: X (выше), Y (ниже). 3+ ноты: X (самая высокая),
+    Y (средняя по высоте), Z (самая низкая).
     """
-    low_max, mid_max = bands
-    low = [n for n in sounding if n <= low_max]
-    mid = [n for n in sounding if low_max < n <= mid_max]
-    high = [n for n in sounding if n > mid_max]
-    voices: Dict[str, int] = {}
-    if low:
-        voices["Z"] = min(low)
-    if mid:
-        voices["B"] = max(mid)
-    if high:
-        voices["A"] = max(high)
-    return voices
+    s = sorted(sounding, reverse=True)  # от высокой к низкой
+    k = len(s)
+    if k == 0:
+        return {}
+    if k == 1:
+        return {"X": s[0]}
+    if k == 2:
+        return {"X": s[0], "Y": s[1]}
+    return {"X": s[0], "Y": s[k // 2], "Z": s[-1]}
 
 
 class _Synth:
     """Пошаговое моделирование движения. Между точками путь линейный."""
 
-    def __init__(self, cfg: Config, bands: Tuple[int, int]) -> None:
+    def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
-        self.bands = bands
         # Фаза 0.25 даёт нулевое смещение: старт точно в центре
         self.phase = {v: 0.25 for v in VOICES}
         self.freq = {v: 0.0 for v in VOICES}
-        self.swing = {"Z": cfg.swing_z, "A": cfg.swing_xy, "B": cfg.swing_xy}
-        self.vmax = {"Z": cfg.max_z_speed, "A": cfg.max_xy_speed, "B": cfg.max_xy_speed}
+        self.swing = {"X": cfg.swing_xy, "Y": cfg.swing_xy, "Z": cfg.swing_z}
         self.now = 0.0
         self.points: List[Point] = []
         self.emit()
 
     def position(self) -> Tuple[float, float, float]:
         cfg = self.cfg
-        da = cfg.swing_xy / 2 * triangle(self.phase["A"])
-        db = cfg.swing_xy / 2 * triangle(self.phase["B"])
-        dz = cfg.swing_z / 2 * triangle(self.phase["Z"])
-        # CoreXY: мотор A = X+Y, мотор B = X-Y
-        x = cfg.center_x + (da + db) / 2
-        y = cfg.center_y + (da - db) / 2
-        z = cfg.center_z + dz
+        x = cfg.center_x + cfg.swing_xy / 2 * triangle(self.phase["X"])
+        y = cfg.center_y + cfg.swing_xy / 2 * triangle(self.phase["Y"])
+        z = cfg.center_z + cfg.swing_z / 2 * triangle(self.phase["Z"])
         return x, y, z
 
     def emit(self) -> None:
@@ -211,13 +203,19 @@ class _Synth:
             self.emit()
 
     def set_sounding(self, sounding: List[int]) -> None:
-        assign = assign_voices(sounding, self.bands)
+        assign = assign_voices(sounding)
+        cfg = self.cfg
+        # X и Y вместе дают сумму на моторе A/B: делим лимит между звучащими осями
+        n_xy = sum(1 for v in ("X", "Y") if v in assign)
         for v in VOICES:
-            if v in assign:
-                f = fit_frequency(note_to_freq(assign[v]), self.swing[v], self.vmax[v], self.cfg)
-                self.freq[v] = f
-            else:
+            if v not in assign:
                 self.freq[v] = 0.0
+                continue
+            if v == "Z":
+                vmax = cfg.max_z_speed
+            else:
+                vmax = cfg.max_xy_speed / max(1, n_xy)
+            self.freq[v] = fit_frequency(note_to_freq(assign[v]), self.swing[v], vmax, cfg)
 
 
 def read_events(path: str, cfg: Config) -> Tuple[List[tuple], int]:
@@ -236,8 +234,8 @@ def read_events(path: str, cfg: Config) -> Tuple[List[tuple], int]:
     return events, notes
 
 
-def simulate(events: List[tuple], cfg: Config, bands: Tuple[int, int]) -> List[Point]:
-    synth = _Synth(cfg, bands)
+def simulate(events: List[tuple], cfg: Config) -> List[Point]:
+    synth = _Synth(cfg)
     active: List[Tuple[int, int]] = []  # (нота, канал) звучащих нот
     for t, kind, note, ch in events:
         synth.run_until(t)
@@ -290,7 +288,7 @@ def convert_file(in_path: str, out_path: str, cfg: Optional[Config] = None) -> S
     events, notes = read_events(in_path, cfg)
     pitches = [e[2] for e in events if e[1] == "on"]
     bands = note_bands(pitches)
-    points = simulate(events, cfg, bands)
+    points = simulate(events, cfg)
     lines = build_gcode(points, cfg)
     with open(out_path, "w", encoding="ascii", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
