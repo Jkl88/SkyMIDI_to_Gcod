@@ -41,10 +41,14 @@ class Config:
     # Шагов на мм (микрошаг 16)
     steps_ab: float = 80.0
     steps_z: float = 400.0
-    # Лимиты скорости, мм/с (мотор A/B и Z)
-    max_xy_speed: float = 100.0
+    # Лимит скорости мотора A/B, мм/с (15000 мм/мин = 250 мм/с)
+    max_xy_speed: float = 250.0
+    # Лимит скорости Z, мм/с
     max_z_speed: float = 20.0
-    # Диапазон частот (шагов в секунду), Гц
+    # Скорость X/Y, мм/мин: ноты укладываются в этот диапазон октавами
+    feed_min: float = 5000.0
+    feed_max: float = 15000.0
+    # Диапазон частот для Z (шагов в секунду), Гц
     freq_min: float = 40.0
     freq_max: float = 4000.0
     # Пропускать канал ударных (MIDI канал 10, индекс 9)
@@ -61,6 +65,10 @@ class Config:
             raise ValueError("Лимиты скорости должны быть больше 0")
         if self.freq_min <= 0 or self.freq_max < self.freq_min:
             raise ValueError("Неверный диапазон частот")
+        if self.feed_min <= 0 or self.feed_max < self.feed_min:
+            raise ValueError("Неверный диапазон скорости X/Y")
+        if self.feed_max / 60.0 > self.max_xy_speed:
+            raise ValueError("Скорость X/Y (feed_max) выше лимита мотора A/B")
         checks = (
             ("X", self.center_x, self.x_min, self.x_max),
             ("Y", self.center_y, self.y_min, self.y_max),
@@ -100,6 +108,22 @@ def motor_speed(freq: float, steps: float, vmax: float, cfg: Config) -> float:
     while f / steps > vmax:
         f /= 2
     return f / steps
+
+
+def xy_speed(note: int, cfg: Config) -> float:
+    """Скорость мотора A/B (мм/с) для ноты.
+
+    Пропорциональна частоте (интервалы сохраняются), но октавами приводится
+    в диапазон feed_min..feed_max мм/мин. Так скорость всегда 5000–15000 мм/мин.
+    """
+    v = note_to_freq(note) / cfg.steps_ab
+    lo = cfg.feed_min / 60.0
+    hi = cfg.feed_max / 60.0
+    while v > hi:
+        v /= 2
+    while v < lo:
+        v *= 2
+    return v
 
 
 def note_bands(pitches: List[int]) -> Tuple[int, int]:
@@ -151,6 +175,8 @@ class _Motion:
         self.cfg = cfg
         self.x, self.y, self.z = cfg.center_x, cfg.center_y, cfg.center_z
         self.va = self.vb = self.vz = 0.0
+        # Направление каждого мотора; меняется на каждой новой ноте
+        self.da = self.db = self.dz = 1.0
         self.now = 0.0
         self.points: List[Point] = [(0.0, self.x, self.y, self.z)]
 
@@ -190,6 +216,13 @@ class _Motion:
             self.va, self.vb = self.vb, self.va
         if (self.z >= cfg.z_max - eps and self.vz > 0) or (self.z <= cfg.z_min + eps and self.vz < 0):
             self.vz = -self.vz
+        # Направление после отражения: знак текущей скорости
+        if self.va:
+            self.da = _sgn(self.va)
+        if self.vb:
+            self.db = _sgn(self.vb)
+        if self.vz:
+            self.dz = _sgn(self.vz)
 
     def _record(self) -> None:
         point = (self.now, self.x, self.y, self.z)
@@ -217,20 +250,19 @@ class _Motion:
                 self._reflect()
             self._record()
 
-    def set_speeds(self, sounding: List[int]) -> None:
+    def set_speeds(self, sounding: List[int], flip: bool) -> None:
         cfg = self.cfg
         voices = assign_voices(sounding)
-        sa = _sgn(self.va)
-        sb = _sgn(self.vb)
+        if flip:
+            self.da, self.db, self.dz = -self.da, -self.db, -self.dz
         if len(sounding) == 1:
-            sb = sa  # одна нота: оба мотора в одну сторону, движение по X
-        sz = _sgn(self.vz)
-        ma = motor_speed(note_to_freq(voices["A"]), cfg.steps_ab, cfg.max_xy_speed, cfg) if "A" in voices else 0.0
-        mb = motor_speed(note_to_freq(voices["B"]), cfg.steps_ab, cfg.max_xy_speed, cfg) if "B" in voices else 0.0
+            self.db = self.da  # одна нота: оба мотора в одну сторону, движение по X
+        ma = xy_speed(voices["A"], cfg) if "A" in voices else 0.0
+        mb = xy_speed(voices["B"], cfg) if "B" in voices else 0.0
         mz = motor_speed(note_to_freq(voices["Z"]), cfg.steps_z, cfg.max_z_speed, cfg) if "Z" in voices else 0.0
-        self.va = sa * ma
-        self.vb = sb * mb
-        self.vz = sz * mz
+        self.va = self.da * ma
+        self.vb = self.db * mb
+        self.vz = self.dz * mz
 
 
 def read_events(path: str, cfg: Config) -> Tuple[List[tuple], int]:
@@ -252,13 +284,19 @@ def read_events(path: str, cfg: Config) -> Tuple[List[tuple], int]:
 def simulate(events: List[tuple], cfg: Config) -> List[Point]:
     motion = _Motion(cfg)
     active: List[Tuple[int, int]] = []  # (нота, канал) звучащих нот
+    last_on: Optional[float] = None
     for t, kind, note, ch in events:
         motion.advance(t)
+        flip = False
         if kind == "on":
             active.append((note, ch))
+            # Каждая новая нота разворачивает движение; аккорд в один момент - один разворот
+            if last_on != t:
+                flip = True
+                last_on = t
         elif (note, ch) in active:
             active.remove((note, ch))
-        motion.set_speeds([n for n, _ in active])
+        motion.set_speeds([n for n, _ in active], flip)
     return motion.points
 
 

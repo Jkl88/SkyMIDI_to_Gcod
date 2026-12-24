@@ -12,6 +12,7 @@ from midi2gcode import (
     assign_voices,
     convert_file,
     motor_speed,
+    xy_speed,
     note_bands,
     note_to_freq,
 )
@@ -89,7 +90,7 @@ class ConverterTests(unittest.TestCase):
         # A4 = 440 Гц, 80 шагов/мм -> 5.5 мм/с на каждом моторе за 1 с
         text = self.convert([(0.0, 1.0, 69, 0)])
         a, b, z = motor_paths(text)
-        expected = 440.0 / self.cfg.steps_ab
+        expected = xy_speed(69, self.cfg)
         self.assertAlmostEqual(a, expected, delta=0.02)
         self.assertAlmostEqual(b, expected, delta=0.02)
         self.assertAlmostEqual(z, 0.0, delta=0.002)
@@ -101,16 +102,16 @@ class ConverterTests(unittest.TestCase):
         # 69 (440 Гц) на A, 57 (220 Гц) на B, Z стоит
         text = self.convert([(0.0, 1.0, 57, 0), (0.0, 1.0, 69, 0)])
         a, b, z = motor_paths(text)
-        self.assertAlmostEqual(a, 440.0 / self.cfg.steps_ab, delta=0.02)
-        self.assertAlmostEqual(b, 220.0 / self.cfg.steps_ab, delta=0.02)
+        self.assertAlmostEqual(a, xy_speed(69, self.cfg), delta=0.02)
+        self.assertAlmostEqual(b, xy_speed(57, self.cfg), delta=0.02)
         self.assertAlmostEqual(z, 0.0, delta=0.002)
 
     def test_three_notes_bass_on_z(self):
         # 33 (55 Гц) на Z, 57 на B, 69 на A
         text = self.convert([(0.0, 1.0, 33, 0), (0.0, 1.0, 57, 0), (0.0, 1.0, 69, 0)])
         a, b, z = motor_paths(text)
-        self.assertAlmostEqual(a, 440.0 / self.cfg.steps_ab, delta=0.02)
-        self.assertAlmostEqual(b, 220.0 / self.cfg.steps_ab, delta=0.02)
+        self.assertAlmostEqual(a, xy_speed(69, self.cfg), delta=0.02)
+        self.assertAlmostEqual(b, xy_speed(57, self.cfg), delta=0.02)
         self.assertAlmostEqual(z, 55.0 / self.cfg.steps_z, delta=0.002)
 
     def test_long_note_bounces_inside_table(self):
@@ -123,7 +124,7 @@ class ConverterTests(unittest.TestCase):
             self.assertTrue(c.y_min - 0.002 <= y <= c.y_max + 0.002, y)
         a, b, _ = motor_paths(text)
         # Суммарный путь моторов = скорость * время, разворот его не меняет
-        self.assertAlmostEqual(a + b, (440.0 / c.steps_ab) * 2 * 40.0, delta=0.5)
+        self.assertAlmostEqual(a + b, xy_speed(69, c) * 2 * 40.0, delta=0.5)
 
     def test_positions_stay_inside_table(self):
         rnd = random.Random(1)
@@ -218,7 +219,7 @@ class ConverterTests(unittest.TestCase):
         for _, _, new in trajectory(text):
             self.assertLessEqual(new[0], 190.0 + 0.002)
         a, b, _ = motor_paths(text)
-        self.assertAlmostEqual(a + b, 2 * (440.0 / cfg.steps_ab) * 5.0, delta=0.1)
+        self.assertAlmostEqual(a + b, 2 * xy_speed(69, cfg) * 5.0, delta=0.1)
 
     def test_note_starts_on_corner_stays_inside(self):
         cfg = Config(center_x=190.0, x_max=190.0, center_y=190.0, y_max=190.0)
@@ -226,6 +227,45 @@ class ConverterTests(unittest.TestCase):
         for _, _, new in trajectory(text):
             self.assertLessEqual(new[0], 190.0 + 0.002)
             self.assertLessEqual(new[1], 190.0 + 0.002)
+
+    def test_feedrate_in_window_for_xy(self):
+        # Одна нота на X: все подачи движения в окне 5000..15000 мм/мин
+        text = self.convert([(0.0, 2.0, 57, 0)])
+        feeds = [f for f in re.findall(r"G1 X\S+ Y\S+ Z\S+ F(\S+)", text) if f not in ("3000", "3000.0")]
+        self.assertGreater(len(feeds), 0)
+        for f in feeds:
+            self.assertGreaterEqual(float(f), 5000.0 - 0.5)
+            self.assertLessEqual(float(f), 15000.0 + 0.5)
+
+    def test_xy_speed_octave_window(self):
+        for note in range(20, 110):
+            v = xy_speed(note, self.cfg)
+            self.assertGreaterEqual(v * 60, self.cfg.feed_min - 1e-6)
+            self.assertLessEqual(v * 60, self.cfg.feed_max + 1e-6)
+
+    def test_each_new_note_reverses_direction(self):
+        # Две ноты подряд: вторая начинается через 1 с и должна развернуть ход
+        # Короткие ноты: голова не доходит до края, отражения нет
+        text = self.convert([(0.0, 0.2, 69, 0), (0.2, 0.4, 69, 0)])
+        t = 0.0
+        first, second = 0.0, 0.0
+        for dt, old, new in trajectory(text):
+            start, t = t, t + dt
+            dx = new[0] - old[0]
+            if t <= 0.2 + 1e-9:
+                first += dx
+            elif start >= 0.2 - 1e-9:
+                second += dx
+        self.assertNotEqual(first, 0.0)
+        self.assertNotEqual(second, 0.0)
+        # Знак движения у второй ноты противоположен первой
+        self.assertLess(first * second, 0.0)
+
+    def test_chord_reverses_once(self):
+        # Аккорд из двух нот в один момент: один разворот, ход в минус
+        text = self.convert([(0.0, 1.0, 57, 0), (0.0, 1.0, 69, 0)])
+        dxs = [new[0] - old[0] for _, old, new in trajectory(text)]
+        self.assertLess(sum(dxs), 0.0)
 
     def test_invalid_bounds_raise(self):
         with self.assertRaises(ValueError):
