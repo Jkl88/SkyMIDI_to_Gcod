@@ -66,6 +66,8 @@ class Config:
             ("Z", self.center_z, self.z_min, self.z_max),
         )
         for axis, c, lo, hi in checks:
+            if not lo < hi:
+                raise ValueError(f"Границы оси {axis}: минимум должен быть меньше максимума")
             if not lo <= c <= hi:
                 raise ValueError(f"Центр по оси {axis} вне границ стола")
 
@@ -198,9 +200,12 @@ class _Motion:
     def advance(self, to: float) -> None:
         """Двигает голову с постоянными скоростями до момента to."""
         while to - self.now > 1e-12:
+            # Голова может стоять на границе со скоростью наружу (новая нота
+            # на краю стола): сначала отражаем, иначе время до границы 0
+            self._reflect()
             tb = self._time_to_bound()
             step = to - self.now
-            hit = tb is not None and tb < step
+            hit = tb is not None and tb <= step
             dt = tb if hit else step
             vx, vy = self._vel_xy()
             self.x += vx * dt
@@ -271,6 +276,12 @@ def build_gcode(points: List[Point], cfg: Config) -> List[str]:
     tmc = [f"SET_TMC_FIELD STEPPER=stepper_{a} FIELD=en_spreadcycle VALUE={{}}" for a in ("x", "y", "z")]
     if cfg.spreadcycle:
         lines += [s.format(1) for s in tmc]
+    eps = 1e-3
+    for _, x, y, z in points:
+        if not (cfg.x_min - eps <= x <= cfg.x_max + eps
+                and cfg.y_min - eps <= y <= cfg.y_max + eps
+                and cfg.z_min - eps <= z <= cfg.z_max + eps):
+            raise RuntimeError(f"Точка ({x:.3f}, {y:.3f}, {z:.3f}) вышла за границы стола")
     for (t0, x0, y0, z0), (t1, x1, y1, z1) in zip(points, points[1:]):
         dt = t1 - t0
         if dt <= 1e-9:

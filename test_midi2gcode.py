@@ -211,6 +211,26 @@ class ConverterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.convert([])
 
+    def test_note_starts_on_edge_stays_inside(self):
+        # Центр ровно на границе: нота с движением наружу не должна уйти за стол
+        cfg = Config(center_x=190.0, x_max=190.0)
+        text = self.convert([(0.0, 5.0, 69, 0)], cfg)
+        for _, _, new in trajectory(text):
+            self.assertLessEqual(new[0], 190.0 + 0.002)
+        a, b, _ = motor_paths(text)
+        self.assertAlmostEqual(a + b, 2 * (440.0 / cfg.steps_ab) * 5.0, delta=0.1)
+
+    def test_note_starts_on_corner_stays_inside(self):
+        cfg = Config(center_x=190.0, x_max=190.0, center_y=190.0, y_max=190.0)
+        text = self.convert([(0.0, 3.0, 69, 0), (0.0, 3.0, 57, 0)], cfg)
+        for _, _, new in trajectory(text):
+            self.assertLessEqual(new[0], 190.0 + 0.002)
+            self.assertLessEqual(new[1], 190.0 + 0.002)
+
+    def test_invalid_bounds_raise(self):
+        with self.assertRaises(ValueError):
+            Config(x_min=190.0, x_max=190.0).validate()
+
     def test_invalid_config_raises(self):
         with self.assertRaises(ValueError):
             Config(max_xy_speed=-1.0).validate()
