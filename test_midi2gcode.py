@@ -1,0 +1,156 @@
+import math
+import os
+import re
+import random
+import tempfile
+import unittest
+
+import mido
+
+from midi2gcode import Config, convert_file
+
+TICKS_PER_SEC = 960  # ticks_per_beat=480, темп 120 BPM
+
+
+def write_midi(path, notes):
+    """notes: список (начало_с, конец_с, нота, канал)."""
+    mid = mido.MidiFile(ticks_per_beat=480)
+    track = mido.MidiTrack()
+    mid.tracks.append(track)
+    track.append(mido.MetaMessage("set_tempo", tempo=500000, time=0))
+    events = []
+    for start, end, pitch, ch in notes:
+        events.append((start, 1, mido.Message("note_on", note=pitch, velocity=80, channel=ch)))
+        events.append((end, 0, mido.Message("note_off", note=pitch, velocity=0, channel=ch)))
+    events.sort(key=lambda e: (e[0], e[1]))
+    last = 0
+    for sec, _, msg in events:
+        ticks = int(round(sec * TICKS_PER_SEC))
+        msg.time = ticks - last
+        last = ticks
+        track.append(msg)
+    mid.save(path)
+
+
+def trajectory(text):
+    """Список (dt, pos_prev, pos_new, feed) для каждого G1/G4 после стартовой позиции."""
+    pos = None
+    out = []
+    for line in text.splitlines():
+        m = re.match(r"G1 X(\S+) Y(\S+) Z(\S+) F(\S+)", line)
+        if m:
+            x, y, z, f = map(float, m.groups())
+            if pos is None:  # стартовая G1 в центр
+                pos = (x, y, z)
+                continue
+            new = (x, y, z)
+            dist = math.dist(pos, new)
+            dt = dist * 60.0 / f
+            out.append((dt, pos, new))
+            pos = new
+            continue
+        g = re.match(r"G4 P(\d+)", line)
+        if g and pos is not None:
+            out.append((int(g.group(1)) / 1000.0, pos, pos))
+    return out
+
+
+def sign_changes(values):
+    count = 0
+    prev = 0
+    for v in values:
+        if abs(v) < 1e-6:
+            continue
+        s = 1 if v > 0 else -1
+        if prev and s != prev:
+            count += 1
+        prev = s
+    return count
+
+
+class ConverterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.cfg = Config()
+
+    def convert(self, notes, cfg=None):
+        mid_path = os.path.join(self.tmp, "in.mid")
+        out_path = os.path.join(self.tmp, "out.gcode")
+        write_midi(mid_path, notes)
+        convert_file(mid_path, out_path, cfg or self.cfg)
+        with open(out_path, encoding="ascii") as f:
+            return f.read()
+
+    def test_bass_note_frequency_on_z(self):
+        # A1 = 55 Гц, одна нота ниже порога -> голос Z, 1 секунда
+        text = self.convert([(0.0, 1.0, 33, 0)])
+        dz = [b[2][2] - b[1][2] for b in trajectory(text)]
+        # За 1 с: 2 * 55 = 110 разворотов
+        self.assertAlmostEqual(sign_changes(dz), 110, delta=3)
+
+    def test_melody_note_on_corexy_motor_a(self):
+        # A4 = 440 Гц -> лимит скорости сдвигает на октаву: 220 Гц, голос A
+        text = self.convert([(0.0, 1.0, 69, 0)])
+        moves = trajectory(text)
+        dx = [m[2][0] - m[1][0] for m in moves]
+        self.assertAlmostEqual(sign_changes(dx), 440, delta=4)
+        # Голос B молчит: X-cx == Y-cy для всех точек
+        for _, _, new in moves:
+            self.assertAlmostEqual(new[0] - self.cfg.center_x, new[1] - self.cfg.center_y, delta=0.002)
+
+    def test_positions_stay_inside_table(self):
+        rnd = random.Random(1)
+        notes = []
+        for _ in range(60):
+            start = rnd.uniform(0, 4)
+            notes.append((start, start + rnd.uniform(0.1, 0.8), rnd.randint(28, 84), 0))
+        text = self.convert(notes)
+        c = self.cfg
+        for _, _, new in trajectory(text):
+            x, y, z = new
+            self.assertTrue(c.x_min <= x <= c.x_max, x)
+            self.assertTrue(c.y_min <= y <= c.y_max, y)
+            self.assertTrue(c.z_min <= z <= c.z_max, z)
+
+    def test_speed_limits_respected(self):
+        rnd = random.Random(2)
+        notes = []
+        for _ in range(60):
+            start = rnd.uniform(0, 4)
+            notes.append((start, start + rnd.uniform(0.1, 0.8), rnd.randint(28, 96), 0))
+        text = self.convert(notes)
+        c = self.cfg
+        eps = 0.002  # округление координат до 0.001 мм
+        for dt, old, new in trajectory(text):
+            if dt <= 0:
+                continue
+            dx = new[0] - old[0]
+            dy = new[1] - old[1]
+            dz = new[2] - old[2]
+            self.assertLessEqual((abs(dz) - eps) / dt, c.max_z_speed * 1.001)
+            self.assertLessEqual((abs(dx + dy) - eps) / dt, c.max_xy_speed * 1.001)
+            self.assertLessEqual((abs(dx - dy) - eps) / dt, c.max_xy_speed * 1.001)
+
+    def test_stealth_mode_on_and_off(self):
+        text = self.convert([(0.0, 0.5, 60, 0)])
+        lines = text.splitlines()
+        first_move = next(i for i, l in enumerate(lines) if l.startswith("G1 X") and "F3000" not in l)
+        on = [i for i, l in enumerate(lines) if "en_spreadcycle VALUE=1" in l]
+        off = [i for i, l in enumerate(lines) if "en_spreadcycle VALUE=0" in l]
+        self.assertEqual(len(on), 3)
+        self.assertEqual(len(off), 3)
+        self.assertTrue(max(on) < first_move)
+        self.assertTrue(min(off) > first_move)
+
+    def test_no_notes_raises(self):
+        with self.assertRaises(ValueError):
+            self.convert([])
+
+    def test_invalid_config_raises(self):
+        bad = Config(swing_xy=500.0)  # размах выходит за стол
+        with self.assertRaises(ValueError):
+            bad.validate()
+
+
+if __name__ == "__main__":
+    unittest.main()
