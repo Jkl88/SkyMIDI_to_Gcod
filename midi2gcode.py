@@ -1,9 +1,10 @@
 """MIDI -> G-code для Flashforge Adventurer 5M с прошивкой Z-Mod (Klipper).
 
-Схема голосов:
-  Z - стол: только низкие ноты (ниже bass_threshold), самая низкая из них;
-  A - верхний голос: мотор A (CoreXY: X+Y), самая высокая нота из остальных;
-  B - средний голос: мотор B (CoreXY: X-Y), следующая по высоте нота.
+Схема голосов. Все ноты файла делятся на три равные по количеству группы
+(низкие, средние, высокие), границы берутся из самого файла, а не из заданной ноты:
+  Z - стол: самая низкая нота из низкой группы;
+  B - средний голос: мотор B (CoreXY: X-Y), самая высокая нота из средней группы;
+  A - верхний голос: мотор A (CoreXY: X+Y), самая высокая нота из высокой группы.
 Движение по X/Y колеблется вокруг центра стола (center_x, center_y).
 
 Каждый голос - треугольная вибрация мотора вокруг центра стола. Частота
@@ -49,8 +50,6 @@ class Config:
     # Диапазон частот, Гц
     freq_min: float = 40.0
     freq_max: float = 800.0
-    # Одна нота ниже этого MIDI-номера уходит на бас (Z)
-    bass_threshold: int = 55
     # Пропускать канал ударных (MIDI канал 10, индекс 9)
     skip_drums: bool = True
     # На время мелодии включать SpreadCycle (громко), в конце вернуть StealthChop
@@ -85,6 +84,8 @@ class Stats:
     moves: int
     duration: float
     notes: int
+    low_max: int  # верхняя граница низкой группы (MIDI номер)
+    mid_max: int  # верхняя граница средней группы (MIDI номер)
 
 
 def note_to_freq(note: int) -> float:
@@ -112,29 +113,49 @@ def fit_frequency(freq: float, swing: float, vmax: float, cfg: Config) -> float:
     return f
 
 
-def assign_voices(sounding: List[int], cfg: Config) -> Dict[str, int]:
-    """Распределяет звучащие ноты по голосам.
+def note_bands(pitches: List[int]) -> Tuple[int, int]:
+    """Границы групп по распределению нот файла: (верх низкой, верх средней).
 
-    Z (стол) играет только низкие ноты (ниже bass_threshold), самую низкую из них.
-    Остальные ноты идут на X/Y: высокая - A, следующая по высоте - B.
+    Ноты сортируются, и каждая треть по количеству нот образует группу.
+    Ноты с одинаковым номером всегда попадают в одну группу.
     """
-    low = sorted(n for n in sounding if n < cfg.bass_threshold)
-    high = sorted(n for n in sounding if n >= cfg.bass_threshold)
+    if not pitches:
+        raise ValueError("В MIDI-файле нет нот (с учётом фильтра ударных)")
+    s = sorted(pitches)
+    n = len(s)
+    low_max = s[max(0, math.ceil(n / 3) - 1)]
+    mid_max = s[max(0, math.ceil(2 * n / 3) - 1)]
+    return low_max, max(low_max, mid_max)
+
+
+def assign_voices(sounding: List[int], bands: Tuple[int, int]) -> Dict[str, int]:
+    """Распределяет звучащие ноты по голосам по группам.
+
+    Z: самая низкая нота из низкой группы.
+    B: самая высокая нота из средней группы.
+    A: самая высокая нота из высокой группы.
+    Пустая группа - голос молчит.
+    """
+    low_max, mid_max = bands
+    low = [n for n in sounding if n <= low_max]
+    mid = [n for n in sounding if low_max < n <= mid_max]
+    high = [n for n in sounding if n > mid_max]
     voices: Dict[str, int] = {}
     if low:
-        voices["Z"] = low[0]
+        voices["Z"] = min(low)
+    if mid:
+        voices["B"] = max(mid)
     if high:
-        voices["A"] = high[-1]
-        if len(high) >= 2:
-            voices["B"] = high[-2]
+        voices["A"] = max(high)
     return voices
 
 
 class _Synth:
     """Пошаговое моделирование движения. Между точками путь линейный."""
 
-    def __init__(self, cfg: Config) -> None:
+    def __init__(self, cfg: Config, bands: Tuple[int, int]) -> None:
         self.cfg = cfg
+        self.bands = bands
         # Фаза 0.25 даёт нулевое смещение: старт точно в центре
         self.phase = {v: 0.25 for v in VOICES}
         self.freq = {v: 0.0 for v in VOICES}
@@ -190,7 +211,7 @@ class _Synth:
             self.emit()
 
     def set_sounding(self, sounding: List[int]) -> None:
-        assign = assign_voices(sounding, self.cfg)
+        assign = assign_voices(sounding, self.bands)
         for v in VOICES:
             if v in assign:
                 f = fit_frequency(note_to_freq(assign[v]), self.swing[v], self.vmax[v], self.cfg)
@@ -215,8 +236,8 @@ def read_events(path: str, cfg: Config) -> Tuple[List[tuple], int]:
     return events, notes
 
 
-def simulate(events: List[tuple], cfg: Config) -> List[Point]:
-    synth = _Synth(cfg)
+def simulate(events: List[tuple], cfg: Config, bands: Tuple[int, int]) -> List[Point]:
+    synth = _Synth(cfg, bands)
     active: List[Tuple[int, int]] = []  # (нота, канал) звучащих нот
     for t, kind, note, ch in events:
         synth.run_until(t)
@@ -267,11 +288,12 @@ def convert_file(in_path: str, out_path: str, cfg: Optional[Config] = None) -> S
     cfg = cfg or Config()
     cfg.validate()
     events, notes = read_events(in_path, cfg)
-    if not events:
-        raise ValueError("В MIDI-файле нет нот (с учётом фильтра ударных)")
-    points = simulate(events, cfg)
+    pitches = [e[2] for e in events if e[1] == "on"]
+    bands = note_bands(pitches)
+    points = simulate(events, cfg, bands)
     lines = build_gcode(points, cfg)
     with open(out_path, "w", encoding="ascii", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
     moves = sum(1 for line in lines if line.startswith("G1 X"))
-    return Stats(lines=len(lines), moves=moves, duration=points[-1][0], notes=notes)
+    return Stats(lines=len(lines), moves=moves, duration=points[-1][0], notes=notes,
+                 low_max=bands[0], mid_max=bands[1])

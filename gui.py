@@ -92,7 +92,6 @@ class App(tk.Tk):
         values = {}
         for attr, entry in self.entries.items():
             values[attr] = float(entry.get().replace(",", "."))
-        values["bass_threshold"] = 55
         for attr, var in self.bool_vars.items():
             values[attr] = bool(var.get())
         return Config(**values)
@@ -121,7 +120,8 @@ class App(tk.Tk):
         self.write_log(
             f"Готово: {out_path}\n"
             f"  нот: {stats.notes}, строк: {stats.lines}, движений: {stats.moves}, "
-            f"длительность: {stats.duration:.1f} с"
+            f"длительность: {stats.duration:.1f} с\n"
+            f"  группы нот: низкие <= {stats.low_max}, средние <= {stats.mid_max}, высокие выше"
         )
 
 
