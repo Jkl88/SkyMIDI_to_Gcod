@@ -7,7 +7,7 @@ import unittest
 
 import mido
 
-from midi2gcode import Config, convert_file
+from midi2gcode import Config, convert_file, fit_frequency, note_to_freq
 
 TICKS_PER_SEC = 960  # ticks_per_beat=480, темп 120 BPM
 
@@ -85,15 +85,17 @@ class ConverterTests(unittest.TestCase):
         # A1 = 55 Гц, одна нота ниже порога -> голос Z, 1 секунда
         text = self.convert([(0.0, 1.0, 33, 0)])
         dz = [b[2][2] - b[1][2] for b in trajectory(text)]
-        # За 1 с: 2 * 55 = 110 разворотов
-        self.assertAlmostEqual(sign_changes(dz), 110, delta=3)
+        # За 1 с: 2 * f разворотов, f после лимита скорости Z
+        f = fit_frequency(note_to_freq(33), self.cfg.swing_z, self.cfg.max_z_speed, self.cfg)
+        self.assertAlmostEqual(sign_changes(dz), 2 * f, delta=3)
 
     def test_melody_note_on_corexy_motor_a(self):
-        # A4 = 440 Гц -> лимит скорости сдвигает на октаву: 220 Гц, голос A
+        # A4 = 440 Гц -> лимит скорости сдвигает на октаву вниз, голос A
         text = self.convert([(0.0, 1.0, 69, 0)])
         moves = trajectory(text)
         dx = [m[2][0] - m[1][0] for m in moves]
-        self.assertAlmostEqual(sign_changes(dx), 440, delta=4)
+        f = fit_frequency(note_to_freq(69), self.cfg.swing_xy, self.cfg.max_xy_speed, self.cfg)
+        self.assertAlmostEqual(sign_changes(dx), 2 * f, delta=4)
         # Голос B молчит: X-cx == Y-cy для всех точек
         for _, _, new in moves:
             self.assertAlmostEqual(new[0] - self.cfg.center_x, new[1] - self.cfg.center_y, delta=0.002)
@@ -141,6 +143,36 @@ class ConverterTests(unittest.TestCase):
         self.assertEqual(len(off), 3)
         self.assertTrue(max(on) < first_move)
         self.assertTrue(min(off) > first_move)
+
+    def test_high_notes_do_not_move_table(self):
+        # Только высокие ноты: стол (Z) должен стоять на месте, играют X/Y
+        text = self.convert([(0.0, 1.0, 69, 0), (0.0, 1.0, 76, 0)])
+        moves = trajectory(text)
+        for _, _, new in moves:
+            self.assertAlmostEqual(new[2], self.cfg.center_z, delta=0.002)
+        self.assertGreater(len(moves), 100)
+
+    def test_low_note_only_table_with_chord(self):
+        # Низкая нота на Z, две высокие на X/Y: стол качается, X/Y тоже
+        text = self.convert([(0.0, 1.0, 33, 0), (0.0, 1.0, 69, 0), (0.0, 1.0, 76, 0)])
+        moves = trajectory(text)
+        dz = [m[2][2] - m[1][2] for m in moves]
+        self.assertGreater(sign_changes(dz), 20)
+
+    def test_axis_swing_is_visible_and_centered(self):
+        text = self.convert([(0.0, 1.0, 69, 0)])
+        xs = [m[2][0] for m in trajectory(text)]
+        # Голос A: x = центр + da/2, размах da = swing_xy, значит x в центре ± swing/4
+        self.assertAlmostEqual(min(xs), self.cfg.center_x - self.cfg.swing_xy / 4, delta=0.01)
+        self.assertAlmostEqual(max(xs), self.cfg.center_x + self.cfg.swing_xy / 4, delta=0.01)
+        self.assertGreaterEqual(self.cfg.swing_xy, 1.0)
+
+    def test_no_preheat_wait(self):
+        text = self.convert([(0.0, 0.5, 60, 0)])
+        self.assertNotIn("M109", text)
+        self.assertNotIn("M190", text)
+        self.assertIn("M104 S0", text)
+        self.assertIn("M140 S0", text)
 
     def test_no_notes_raises(self):
         with self.assertRaises(ValueError):
