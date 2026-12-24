@@ -27,14 +27,15 @@ Point = Tuple[float, float, float, float]  # (время с, x, y, z)
 @dataclass
 class Config:
     # Стартовая позиция (центр стола), мм
-    center_x: float = 110.0
-    center_y: float = 110.0
+    # X/Y: нулевая точка - центр стола (координаты симметричны относительно 0)
+    center_x: float = 0.0
+    center_y: float = 0.0
     center_z: float = 100.0
     # Границы движения, мм
-    x_min: float = 30.0
-    x_max: float = 190.0
-    y_min: float = 30.0
-    y_max: float = 190.0
+    x_min: float = -80.0
+    x_max: float = 80.0
+    y_min: float = -80.0
+    y_max: float = 80.0
     z_min: float = 30.0
     z_max: float = 180.0
     # Шагов на мм (микрошаг 16)
