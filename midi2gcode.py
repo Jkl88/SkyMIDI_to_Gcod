@@ -1,18 +1,16 @@
 """MIDI -> G-code для Flashforge Adventurer 5M с прошивкой Z-Mod (Klipper).
 
-Схема осей зависит от количества звучащих в этот момент нот:
-  1 нота  - только ось X;
-  2 ноты  - X (более высокая) и Y (более низкая);
-  3+ ноты - X (самая высокая), Y (средняя по высоте), Z (самая низкая).
-Движение по X/Y колеблется вокруг центра стола (center_x, center_y).
-Моторы: A = X+Y, B = X-Y (CoreXY). Лимит скорости моторов делится между
-осями X и Y, которые звучат одновременно, чтобы сумма не превысила лимит.
-Границы низких/средних/высоких нот берутся из распределения нот файла
-(для журнала).
+Принцип (как в mid2cnc и gCodeMusic): звук даёт шаговый мотор, и его тон равен
+частоте шагов. Поэтому нота задаёт постоянную скорость мотора:
+    скорость (мм/с) = частота (Гц) / шагов на мм.
+Мотор идёт с постоянной скоростью и разворачивается только на границе стола.
+Колебаний туда-сюда нет, поэтому планировщик Klipper не дёргает мотор.
 
-Каждый голос - треугольная вибрация мотора вокруг центра стола. Частота
-вибрации равна частоте ноты. Размах колебания задан в Config. Если скорость
-мотора получается больше лимита, частота сдвигается на октаву вниз.
+Схема осей по количеству звучащих в этот момент нот:
+  1 нота   - ось X: оба мотора (A и B) играют одну ноту;
+  2 ноты   - мотор A играет более высокую, мотор B более низкую;
+  3+ ноты  - A: самая высокая, B: средняя по высоте, Z: самая низкая.
+Моторы CoreXY: A = X+Y, B = X-Y.
 """
 
 from __future__ import annotations
@@ -23,7 +21,6 @@ from typing import Dict, List, Optional, Tuple
 
 import mido
 
-VOICES = ("X", "Y", "Z")
 Point = Tuple[float, float, float, float]  # (время с, x, y, z)
 
 
@@ -43,16 +40,12 @@ class Config:
     # Шагов на мм (микрошаг 16)
     steps_ab: float = 80.0
     steps_z: float = 400.0
-    # Лимиты скорости мотора, мм/с
+    # Лимиты скорости, мм/с (мотор A/B и Z)
     max_xy_speed: float = 100.0
     max_z_speed: float = 20.0
-    # Размах колебания (пик-пик), мм. Увеличен, чтобы движение было заметно.
-    # Чем больше размах, тем ниже максимальная частота при лимите скорости.
-    swing_xy: float = 1.0
-    swing_z: float = 0.2
-    # Диапазон частот, Гц
+    # Диапазон частот (шагов в секунду), Гц
     freq_min: float = 40.0
-    freq_max: float = 800.0
+    freq_max: float = 4000.0
     # Пропускать канал ударных (MIDI канал 10, индекс 9)
     skip_drums: bool = True
     # На время мелодии включать SpreadCycle (громко), в конце вернуть StealthChop
@@ -65,20 +58,16 @@ class Config:
             raise ValueError("Шагов на мм должно быть больше 0")
         if min(self.max_xy_speed, self.max_z_speed) <= 0:
             raise ValueError("Лимиты скорости должны быть больше 0")
-        if min(self.swing_xy, self.swing_z) <= 0:
-            raise ValueError("Размах колебания должен быть больше 0")
         if self.freq_min <= 0 or self.freq_max < self.freq_min:
             raise ValueError("Неверный диапазон частот")
-        if self.swing_xy * self.steps_ab < 8 or self.swing_z * self.steps_z < 8:
-            raise ValueError("Размах слишком мал: нужно минимум 8 шагов на полупериод")
         checks = (
-            ("X", self.center_x, self.swing_xy / 2, self.x_min, self.x_max),
-            ("Y", self.center_y, self.swing_xy / 2, self.y_min, self.y_max),
-            ("Z", self.center_z, self.swing_z / 2, self.z_min, self.z_max),
+            ("X", self.center_x, self.x_min, self.x_max),
+            ("Y", self.center_y, self.y_min, self.y_max),
+            ("Z", self.center_z, self.z_min, self.z_max),
         )
-        for axis, c, half, lo, hi in checks:
-            if c - half < lo or c + half > hi:
-                raise ValueError(f"Размах по оси {axis} выходит за границы стола")
+        for axis, c, lo, hi in checks:
+            if not lo <= c <= hi:
+                raise ValueError(f"Центр по оси {axis} вне границ стола")
 
 
 @dataclass
@@ -95,32 +84,26 @@ def note_to_freq(note: int) -> float:
     return 440.0 * 2.0 ** ((note - 69) / 12.0)
 
 
-def triangle(phase: float) -> float:
-    """Треугольная волна в диапазоне [-1, 1]; экстремумы при phase = k/2."""
-    p = phase - math.floor(phase)
-    return 1.0 - 4.0 * abs(p - 0.5)
+def motor_speed(freq: float, steps: float, vmax: float, cfg: Config) -> float:
+    """Скорость мотора (мм/с), при которой шаговая частота равна freq.
 
-
-def fit_frequency(freq: float, swing: float, vmax: float, cfg: Config) -> float:
-    """Приводит частоту в допустимый диапазон и к лимиту скорости мотора.
-
-    За полупериод мотор проходит swing, значит скорость = 2 * swing * f.
+    Если скорость выше лимита, частота сдвигается на октаву вниз.
     """
     f = freq
     while f > cfg.freq_max:
         f /= 2
     while f < cfg.freq_min:
         f *= 2
-    while 2 * swing * f > vmax:
+    while f / steps > vmax:
         f /= 2
-    return f
+    return f / steps
 
 
 def note_bands(pitches: List[int]) -> Tuple[int, int]:
     """Границы групп по распределению нот файла: (верх низкой, верх средней).
 
     Ноты сортируются, и каждая треть по количеству нот образует группу.
-    Ноты с одинаковым номером всегда попадают в одну группу.
+    Используется для журнала GUI.
     """
     if not pitches:
         raise ValueError("В MIDI-файле нет нот (с учётом фильтра ударных)")
@@ -132,90 +115,116 @@ def note_bands(pitches: List[int]) -> Tuple[int, int]:
 
 
 def assign_voices(sounding: List[int]) -> Dict[str, int]:
-    """Распределяет звучащие ноты по осям в зависимости от их количества.
+    """Распределяет звучащие ноты по моторам.
 
-    1 нота: X. 2 ноты: X (выше), Y (ниже). 3+ ноты: X (самая высокая),
-    Y (средняя по высоте), Z (самая низкая).
+    1 нота: A и B играют её (движение по X).
+    2 ноты: A - более высокая, B - более низкая.
+    3+ ноты: A - самая высокая, B - средняя, Z - самая низкая.
     """
     s = sorted(sounding, reverse=True)  # от высокой к низкой
     k = len(s)
     if k == 0:
         return {}
     if k == 1:
-        return {"X": s[0]}
+        return {"A": s[0], "B": s[0]}
     if k == 2:
-        return {"X": s[0], "Y": s[1]}
-    return {"X": s[0], "Y": s[k // 2], "Z": s[-1]}
+        return {"A": s[0], "B": s[1]}
+    return {"A": s[0], "B": s[k // 2], "Z": s[-1]}
 
 
-class _Synth:
-    """Пошаговое моделирование движения. Между точками путь линейный."""
+def _sgn(v: float) -> float:
+    return -1.0 if v < 0 else 1.0
+
+
+class _Motion:
+    """Положение головы и постоянные скорости моторов между событиями.
+
+    Скорости моторов va (A) и vb (B) и vz (Z) со знаком. X = (va+vb)/2,
+    Y = (va-vb)/2. На границе стола скорость отражается, модуль скорости
+    каждого мотора сохраняется, поэтому тон не меняется.
+    """
 
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
-        # Фаза 0.25 даёт нулевое смещение: старт точно в центре
-        self.phase = {v: 0.25 for v in VOICES}
-        self.freq = {v: 0.0 for v in VOICES}
-        self.swing = {"X": cfg.swing_xy, "Y": cfg.swing_xy, "Z": cfg.swing_z}
+        self.x, self.y, self.z = cfg.center_x, cfg.center_y, cfg.center_z
+        self.va = self.vb = self.vz = 0.0
         self.now = 0.0
-        self.points: List[Point] = []
-        self.emit()
+        self.points: List[Point] = [(0.0, self.x, self.y, self.z)]
 
-    def position(self) -> Tuple[float, float, float]:
+    def _vel_xy(self) -> Tuple[float, float]:
+        return (self.va + self.vb) / 2, (self.va - self.vb) / 2
+
+    def _time_to_bound(self) -> Optional[float]:
         cfg = self.cfg
-        x = cfg.center_x + cfg.swing_xy / 2 * triangle(self.phase["X"])
-        y = cfg.center_y + cfg.swing_xy / 2 * triangle(self.phase["Y"])
-        z = cfg.center_z + cfg.swing_z / 2 * triangle(self.phase["Z"])
-        return x, y, z
-
-    def emit(self) -> None:
-        x, y, z = self.position()
-        self.points.append((self.now, x, y, z))
-
-    def advance(self, to: float) -> None:
-        dt = to - self.now
-        if dt <= 0:
-            return
-        for v in VOICES:
-            self.phase[v] += self.freq[v] * dt
-        self.now = to
-
-    def _next_extreme_dt(self) -> Optional[float]:
+        vx, vy = self._vel_xy()
         best: Optional[float] = None
-        for v in VOICES:
-            f = self.freq[v]
-            if f <= 0:
+        for pos, v, lo, hi in (
+            (self.x, vx, cfg.x_min, cfg.x_max),
+            (self.y, vy, cfg.y_min, cfg.y_max),
+            (self.z, self.vz, cfg.z_min, cfg.z_max),
+        ):
+            if v > 1e-12:
+                t = (hi - pos) / v
+            elif v < -1e-12:
+                t = (lo - pos) / v
+            else:
                 continue
-            ph = self.phase[v]
-            k = math.floor(2 * ph + 1e-9) + 1
-            dt = (k / 2 - ph) / f
-            if best is None or dt < best:
-                best = dt
+            if t > 1e-9 and (best is None or t < best):
+                best = t
         return best
 
-    def run_until(self, t: float) -> None:
-        """Ставит точки на всех экстремумах до момента t (не включая его)."""
-        while True:
-            dt = self._next_extreme_dt()
-            if dt is None or self.now + dt >= t:
-                break
-            self.advance(self.now + dt)
-            self.emit()
-
-    def set_sounding(self, sounding: List[int]) -> None:
-        assign = assign_voices(sounding)
+    def _reflect(self) -> None:
         cfg = self.cfg
-        # X и Y вместе дают сумму на моторе A/B: делим лимит между звучащими осями
-        n_xy = sum(1 for v in ("X", "Y") if v in assign)
-        for v in VOICES:
-            if v not in assign:
-                self.freq[v] = 0.0
-                continue
-            if v == "Z":
-                vmax = cfg.max_z_speed
-            else:
-                vmax = cfg.max_xy_speed / max(1, n_xy)
-            self.freq[v] = fit_frequency(note_to_freq(assign[v]), self.swing[v], vmax, cfg)
+        eps = 1e-6
+        vx, vy = self._vel_xy()
+        self.x = min(max(self.x, cfg.x_min), cfg.x_max)
+        self.y = min(max(self.y, cfg.y_min), cfg.y_max)
+        self.z = min(max(self.z, cfg.z_min), cfg.z_max)
+        # Отражение по X: (va, vb) -> (-vb, -va); по Y: (va, vb) -> (vb, va)
+        if (self.x >= cfg.x_max - eps and vx > 0) or (self.x <= cfg.x_min + eps and vx < 0):
+            self.va, self.vb = -self.vb, -self.va
+        if (self.y >= cfg.y_max - eps and vy > 0) or (self.y <= cfg.y_min + eps and vy < 0):
+            self.va, self.vb = self.vb, self.va
+        if (self.z >= cfg.z_max - eps and self.vz > 0) or (self.z <= cfg.z_min + eps and self.vz < 0):
+            self.vz = -self.vz
+
+    def _record(self) -> None:
+        point = (self.now, self.x, self.y, self.z)
+        if self.points and abs(self.points[-1][0] - self.now) < 1e-12:
+            self.points[-1] = point
+        else:
+            self.points.append(point)
+
+    def advance(self, to: float) -> None:
+        """Двигает голову с постоянными скоростями до момента to."""
+        while to - self.now > 1e-12:
+            tb = self._time_to_bound()
+            step = to - self.now
+            hit = tb is not None and tb < step
+            dt = tb if hit else step
+            vx, vy = self._vel_xy()
+            self.x += vx * dt
+            self.y += vy * dt
+            self.z += self.vz * dt
+            self.now += dt
+            if hit:
+                self._reflect()
+            self._record()
+
+    def set_speeds(self, sounding: List[int]) -> None:
+        cfg = self.cfg
+        voices = assign_voices(sounding)
+        sa = _sgn(self.va)
+        sb = _sgn(self.vb)
+        if len(sounding) == 1:
+            sb = sa  # одна нота: оба мотора в одну сторону, движение по X
+        sz = _sgn(self.vz)
+        ma = motor_speed(note_to_freq(voices["A"]), cfg.steps_ab, cfg.max_xy_speed, cfg) if "A" in voices else 0.0
+        mb = motor_speed(note_to_freq(voices["B"]), cfg.steps_ab, cfg.max_xy_speed, cfg) if "B" in voices else 0.0
+        mz = motor_speed(note_to_freq(voices["Z"]), cfg.steps_z, cfg.max_z_speed, cfg) if "Z" in voices else 0.0
+        self.va = sa * ma
+        self.vb = sb * mb
+        self.vz = sz * mz
 
 
 def read_events(path: str, cfg: Config) -> Tuple[List[tuple], int]:
@@ -235,21 +244,16 @@ def read_events(path: str, cfg: Config) -> Tuple[List[tuple], int]:
 
 
 def simulate(events: List[tuple], cfg: Config) -> List[Point]:
-    synth = _Synth(cfg)
+    motion = _Motion(cfg)
     active: List[Tuple[int, int]] = []  # (нота, канал) звучащих нот
     for t, kind, note, ch in events:
-        synth.run_until(t)
-        synth.advance(t)
-        synth.emit()
+        motion.advance(t)
         if kind == "on":
             active.append((note, ch))
         elif (note, ch) in active:
             active.remove((note, ch))
-        synth.set_sounding([n for n, _ in active])
-    # Незакрытые ноты останавливаем в конце
-    synth.set_sounding([])
-    synth.emit()
-    return synth.points
+        motion.set_speeds([n for n, _ in active])
+    return motion.points
 
 
 def build_gcode(points: List[Point], cfg: Config) -> List[str]:
@@ -286,12 +290,14 @@ def convert_file(in_path: str, out_path: str, cfg: Optional[Config] = None) -> S
     cfg = cfg or Config()
     cfg.validate()
     events, notes = read_events(in_path, cfg)
+    if not events:
+        raise ValueError("В MIDI-файле нет нот (с учётом фильтра ударных)")
     pitches = [e[2] for e in events if e[1] == "on"]
-    bands = note_bands(pitches)
+    low_max, mid_max = note_bands(pitches)
     points = simulate(events, cfg)
     lines = build_gcode(points, cfg)
     with open(out_path, "w", encoding="ascii", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
     moves = sum(1 for line in lines if line.startswith("G1 X"))
     return Stats(lines=len(lines), moves=moves, duration=points[-1][0], notes=notes,
-                 low_max=bands[0], mid_max=bands[1])
+                 low_max=low_max, mid_max=mid_max)

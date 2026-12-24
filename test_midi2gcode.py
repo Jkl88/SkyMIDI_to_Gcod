@@ -11,7 +11,7 @@ from midi2gcode import (
     Config,
     assign_voices,
     convert_file,
-    fit_frequency,
+    motor_speed,
     note_bands,
     note_to_freq,
 )
@@ -40,7 +40,7 @@ def write_midi(path, notes):
 
 
 def trajectory(text):
-    """Список (dt, pos_prev, pos_new, feed) для каждого G1/G4 после стартовой позиции."""
+    """Список (dt, pos_prev, pos_new) для каждого G1/G4 после стартовой позиции."""
     pos = None
     out = []
     for line in text.splitlines():
@@ -52,7 +52,7 @@ def trajectory(text):
                 continue
             new = (x, y, z)
             dist = math.dist(pos, new)
-            dt = dist * 60.0 / f
+            dt = dist * 60.0 / f if dist > 0 else 0.0
             out.append((dt, pos, new))
             pos = new
             continue
@@ -62,17 +62,14 @@ def trajectory(text):
     return out
 
 
-def sign_changes(values):
-    count = 0
-    prev = 0
-    for v in values:
-        if abs(v) < 1e-6:
-            continue
-        s = 1 if v > 0 else -1
-        if prev and s != prev:
-            count += 1
-        prev = s
-    return count
+def motor_paths(text):
+    """Пути моторов A (X+Y), B (X-Y) и Z в мм по G-code."""
+    a = b = z = 0.0
+    for _, old, new in trajectory(text):
+        a += abs((new[0] + new[1]) - (old[0] + old[1]))
+        b += abs((new[0] - new[1]) - (old[0] - old[1]))
+        z += abs(new[2] - old[2])
+    return a, b, z
 
 
 class ConverterTests(unittest.TestCase):
@@ -88,56 +85,45 @@ class ConverterTests(unittest.TestCase):
         with open(out_path, encoding="ascii") as f:
             return f.read()
 
-    def test_bass_note_frequency_on_z(self):
-        # Три ноты одновременно: самая низкая (33) уходит на Z, 1 секунда
-        text = self.convert([(0.0, 1.0, 33, 0), (0.0, 1.0, 57, 0), (0.0, 1.0, 69, 0)])
-        dz = [b[2][2] - b[1][2] for b in trajectory(text)]
-        # За 1 с: 2 * f разворотов, f после лимита скорости Z
-        f = fit_frequency(note_to_freq(33), self.cfg.swing_z, self.cfg.max_z_speed, self.cfg)
-        self.assertAlmostEqual(sign_changes(dz), 2 * f, delta=3)
-
-    def test_single_note_only_x_axis(self):
-        # Одна нота -> только ось X: Y и Z стоят на месте, X качается
+    def test_single_note_moves_x_at_step_rate(self):
+        # A4 = 440 Гц, 80 шагов/мм -> 5.5 мм/с на каждом моторе за 1 с
         text = self.convert([(0.0, 1.0, 69, 0)])
-        moves = trajectory(text)
-        for _, _, new in moves:
+        a, b, z = motor_paths(text)
+        expected = 440.0 / self.cfg.steps_ab
+        self.assertAlmostEqual(a, expected, delta=0.02)
+        self.assertAlmostEqual(b, expected, delta=0.02)
+        self.assertAlmostEqual(z, 0.0, delta=0.002)
+        # Чистое движение по X: Y не меняется
+        for _, _, new in trajectory(text):
             self.assertAlmostEqual(new[1], self.cfg.center_y, delta=0.002)
-            self.assertAlmostEqual(new[2], self.cfg.center_z, delta=0.002)
-        dx = [m[2][0] - m[1][0] for m in moves]
-        f = fit_frequency(note_to_freq(69), self.cfg.swing_xy, self.cfg.max_xy_speed, self.cfg)
-        self.assertAlmostEqual(sign_changes(dx), 2 * f, delta=4)
 
-    def test_two_notes_use_x_and_y_not_z(self):
+    def test_two_notes_use_motor_a_and_b(self):
+        # 69 (440 Гц) на A, 57 (220 Гц) на B, Z стоит
         text = self.convert([(0.0, 1.0, 57, 0), (0.0, 1.0, 69, 0)])
-        moves = trajectory(text)
-        for _, _, new in moves:
-            self.assertAlmostEqual(new[2], self.cfg.center_z, delta=0.002)
-        dx = [m[2][0] - m[1][0] for m in moves]
-        dy = [m[2][1] - m[1][1] for m in moves]
-        self.assertGreater(sign_changes(dx), 0)
-        self.assertGreater(sign_changes(dy), 0)
+        a, b, z = motor_paths(text)
+        self.assertAlmostEqual(a, 440.0 / self.cfg.steps_ab, delta=0.02)
+        self.assertAlmostEqual(b, 220.0 / self.cfg.steps_ab, delta=0.02)
+        self.assertAlmostEqual(z, 0.0, delta=0.002)
 
-    def test_voice_split_by_note_count(self):
-        self.assertEqual(assign_voices([69]), {"X": 69})
-        self.assertEqual(assign_voices([69, 33]), {"X": 69, "Y": 33})
-        self.assertEqual(assign_voices([33, 57, 69]), {"X": 69, "Y": 57, "Z": 33})
-        self.assertEqual(assign_voices([]), {})
+    def test_three_notes_bass_on_z(self):
+        # 33 (55 Гц) на Z, 57 на B, 69 на A
+        text = self.convert([(0.0, 1.0, 33, 0), (0.0, 1.0, 57, 0), (0.0, 1.0, 69, 0)])
+        a, b, z = motor_paths(text)
+        self.assertAlmostEqual(a, 440.0 / self.cfg.steps_ab, delta=0.02)
+        self.assertAlmostEqual(b, 220.0 / self.cfg.steps_ab, delta=0.02)
+        self.assertAlmostEqual(z, 55.0 / self.cfg.steps_z, delta=0.002)
 
-    def test_bands_split_notes_into_thirds(self):
-        pitches = list(range(40, 70))  # 30 нот
-        low_max, mid_max = note_bands(pitches)
-        low = [p for p in pitches if p <= low_max]
-        mid = [p for p in pitches if low_max < p <= mid_max]
-        high = [p for p in pitches if p > mid_max]
-        self.assertEqual(len(low), 10)
-        self.assertEqual(len(mid), 10)
-        self.assertEqual(len(high), 10)
-
-    def test_bands_depend_on_file_not_fixed_note(self):
-        # Одни и те же 60 и 64 в разных файлах попадают в разные группы
-        low_file = note_bands([60, 62, 64, 65, 66, 67])
-        high_file = note_bands([40, 50, 60, 70, 80, 90])
-        self.assertNotEqual(low_file, high_file)
+    def test_long_note_bounces_inside_table(self):
+        # 40 с одной ноты: мотор проходит больше стола, разворот на границе
+        text = self.convert([(0.0, 40.0, 69, 0)])
+        c = self.cfg
+        for _, _, new in trajectory(text):
+            x, y, z = new
+            self.assertTrue(c.x_min - 0.002 <= x <= c.x_max + 0.002, x)
+            self.assertTrue(c.y_min - 0.002 <= y <= c.y_max + 0.002, y)
+        a, b, _ = motor_paths(text)
+        # Суммарный путь моторов = скорость * время, разворот его не меняет
+        self.assertAlmostEqual(a + b, (440.0 / c.steps_ab) * 2 * 40.0, delta=0.5)
 
     def test_positions_stay_inside_table(self):
         rnd = random.Random(1)
@@ -149,9 +135,9 @@ class ConverterTests(unittest.TestCase):
         c = self.cfg
         for _, _, new in trajectory(text):
             x, y, z = new
-            self.assertTrue(c.x_min <= x <= c.x_max, x)
-            self.assertTrue(c.y_min <= y <= c.y_max, y)
-            self.assertTrue(c.z_min <= z <= c.z_max, z)
+            self.assertTrue(c.x_min - 0.002 <= x <= c.x_max + 0.002, x)
+            self.assertTrue(c.y_min - 0.002 <= y <= c.y_max + 0.002, y)
+            self.assertTrue(c.z_min - 0.002 <= z <= c.z_max + 0.002, z)
 
     def test_speed_limits_respected(self):
         rnd = random.Random(2)
@@ -165,12 +151,12 @@ class ConverterTests(unittest.TestCase):
         for dt, old, new in trajectory(text):
             if dt <= 0:
                 continue
-            dx = new[0] - old[0]
-            dy = new[1] - old[1]
             dz = new[2] - old[2]
+            da = (new[0] + new[1]) - (old[0] + old[1])
+            db = (new[0] - new[1]) - (old[0] - old[1])
             self.assertLessEqual((abs(dz) - eps) / dt, c.max_z_speed * 1.001)
-            self.assertLessEqual((abs(dx + dy) - eps) / dt, c.max_xy_speed * 1.001)
-            self.assertLessEqual((abs(dx - dy) - eps) / dt, c.max_xy_speed * 1.001)
+            self.assertLessEqual((abs(da) - eps) / dt, c.max_xy_speed * 1.001)
+            self.assertLessEqual((abs(db) - eps) / dt, c.max_xy_speed * 1.001)
 
     def test_stealth_mode_on_and_off(self):
         text = self.convert([(0.0, 0.5, 60, 0)])
@@ -183,27 +169,6 @@ class ConverterTests(unittest.TestCase):
         self.assertTrue(max(on) < first_move)
         self.assertTrue(min(off) > first_move)
 
-    def test_z_only_with_three_or_more_notes(self):
-        self.assertNotIn("Z", assign_voices([88, 90]))
-        self.assertIn("Z", assign_voices([40, 88, 90]))
-
-    def test_three_notes_table_moves(self):
-        # Три ноты: самая низкая на Z, стол качается
-        text = self.convert([(0.0, 1.0, 33, 0), (0.0, 1.0, 57, 0), (0.0, 1.0, 69, 0)])
-        moves = trajectory(text)
-        dz = [m[2][2] - m[1][2] for m in moves]
-        self.assertGreater(sign_changes(dz), 20)
-
-    def test_axis_swing_is_visible_and_centered(self):
-        text = self.convert([(0.0, 1.0, 33, 0), (0.0, 1.0, 57, 0), (0.0, 1.0, 69, 0)])
-        xs = [m[2][0] for m in trajectory(text)]
-        c, s = self.cfg.center_x, self.cfg.swing_xy
-        # x = центр + swing/2 * треугольная волна: |x - c| <= swing/2
-        self.assertLessEqual(max(xs) - c, s / 2 + 0.01)
-        self.assertLessEqual(c - min(xs), s / 2 + 0.01)
-        self.assertGreater(max(xs) - min(xs), s / 4)  # движение заметно
-        self.assertGreaterEqual(self.cfg.swing_xy, 1.0)
-
     def test_no_preheat_wait(self):
         text = self.convert([(0.0, 0.5, 60, 0)])
         self.assertNotIn("M109", text)
@@ -211,14 +176,46 @@ class ConverterTests(unittest.TestCase):
         self.assertIn("M104 S0", text)
         self.assertIn("M140 S0", text)
 
+    def test_voice_split_by_note_count(self):
+        self.assertEqual(assign_voices([69]), {"A": 69, "B": 69})
+        self.assertEqual(assign_voices([69, 33]), {"A": 69, "B": 33})
+        self.assertEqual(assign_voices([33, 57, 69]), {"A": 69, "B": 57, "Z": 33})
+        self.assertEqual(assign_voices([]), {})
+
+    def test_z_only_with_three_or_more_notes(self):
+        self.assertNotIn("Z", assign_voices([88, 90]))
+        self.assertIn("Z", assign_voices([40, 88, 90]))
+
+    def test_motor_speed_folds_octave_above_limit(self):
+        # 440 Гц при лимите 100 мм/с и 80 шагов/мм: 440/80 = 5.5 мм/с, в лимите
+        self.assertAlmostEqual(motor_speed(440.0, 80.0, 100.0, self.cfg), 5.5)
+        # 4000 Гц дало бы 50 мм/с, при лимите 20 мм/с сдвигается на октаву
+        self.assertLessEqual(motor_speed(4000.0, 80.0, 20.0, self.cfg), 20.0)
+
+    def test_bands_split_notes_into_thirds(self):
+        pitches = list(range(40, 70))  # 30 нот
+        low_max, mid_max = note_bands(pitches)
+        low = [p for p in pitches if p <= low_max]
+        mid = [p for p in pitches if low_max < p <= mid_max]
+        high = [p for p in pitches if p > mid_max]
+        self.assertEqual(len(low), 10)
+        self.assertEqual(len(mid), 10)
+        self.assertEqual(len(high), 10)
+
+    def test_bands_depend_on_file_not_fixed_note(self):
+        low_file = note_bands([60, 62, 64, 65, 66, 67])
+        high_file = note_bands([40, 50, 60, 70, 80, 90])
+        self.assertNotEqual(low_file, high_file)
+
     def test_no_notes_raises(self):
         with self.assertRaises(ValueError):
             self.convert([])
 
     def test_invalid_config_raises(self):
-        bad = Config(swing_xy=500.0)  # размах выходит за стол
         with self.assertRaises(ValueError):
-            bad.validate()
+            Config(max_xy_speed=-1.0).validate()
+        with self.assertRaises(ValueError):
+            Config(center_x=500.0).validate()
 
 
 if __name__ == "__main__":

@@ -18,8 +18,6 @@ NUMERIC_FIELDS = [
     ("Центр Z, мм", "center_z"),
     ("Макс. скорость A/B, мм/с", "max_xy_speed"),
     ("Макс. скорость Z, мм/с", "max_z_speed"),
-    ("Размах A/B, мм", "swing_xy"),
-    ("Размах Z, мм", "swing_z"),
     ("Частота min, Гц", "freq_min"),
     ("Частота max, Гц", "freq_max"),
     ("Шагов/мм A/B", "steps_ab"),
