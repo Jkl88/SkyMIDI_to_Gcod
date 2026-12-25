@@ -55,7 +55,15 @@ jobs:
           name: MidiToGcode
           path: dist
 
-      - name: Attach exe to release
+      - name: Create release or attach exe
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.ref_name }}" dist/MidiToGcode.exe --repo "${{ github.repository }}" --clobber
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/MidiToGcode.exe --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" dist/MidiToGcode.exe --repo "$REPO" \
+              --title "MIDI to G-code $TAG" --generate-notes
+          fi
