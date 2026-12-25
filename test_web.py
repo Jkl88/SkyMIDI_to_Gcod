@@ -244,6 +244,33 @@ class WebApiTests(unittest.TestCase):
             for _ in range(held):
                 web_app._CONVERT_SLOTS.release()
 
+    def test_same_client_cannot_run_two_conversions(self):
+        owner_key = None
+        with web_app.app.test_request_context("/", environ_base={"REMOTE_ADDR": "127.0.0.1"}):
+            owner_key = web_app._client_key()
+        web_app._INFLIGHT.add(owner_key)
+        try:
+            r = self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)]))
+            self.assertEqual(r.status_code, 429)
+        finally:
+            web_app._INFLIGHT.discard(owner_key)
+
+    def test_steps_zero_like_values_rejected(self):
+        for cfg in (Config(steps_ab=1e-300), Config(feed_min=0.0), Config(freq_min=0.5),
+                    Config(max_xy_speed=0.0), Config(center_x=5000.0)):
+            with self.assertRaises(ValueError):
+                cfg.validate()
+
+    def test_deadline_stops_slow_conversion(self):
+        import midi2gcode
+        old = midi2gcode.CONVERT_DEADLINE_S
+        midi2gcode.CONVERT_DEADLINE_S = -1.0
+        try:
+            with self.assertRaises(ValueError):
+                convert_bytes(midi_bytes([(i * 1.0, i * 1.0 + 0.5, 60 + i % 5, 0) for i in range(2000)]))
+        finally:
+            midi2gcode.CONVERT_DEADLINE_S = old
+
     def test_convert_releases_slot(self):
         before = web_app._CONVERT_SLOTS._value
         self.assertEqual(self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)])).status_code, 201)

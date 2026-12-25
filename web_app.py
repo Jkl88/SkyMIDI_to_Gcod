@@ -51,6 +51,9 @@ MAX_GCODE_BYTES = int(os.environ.get("SKYMIDI_MAX_GCODE_BYTES", 8 * 1024 * 1024)
 _KIND_EXT = {"midi": ".mid", "gcode": ".gcode"}
 # Сколько конвертаций одновременно держат память (G-code строится целиком)
 _CONVERT_SLOTS = threading.BoundedSemaphore(int(os.environ.get("SKYMIDI_CONVERT_SLOTS", 2)))
+# Клиенты, у которых сейчас идёт конвертация: не больше одной на клиента
+_INFLIGHT: set = set()
+_INFLIGHT_LOCK = threading.Lock()
 # Секрет для хеширования владельцев: ID клиентов в хранилище не видны и не обратимы
 _OWNER_KEY = os.urandom(32)
 # В проде задаётся systemd (StateDirectory). Без переменной берём случайный
@@ -345,8 +348,12 @@ def convert():
     quota = _quota_error(0, owner)
     if quota:
         return jsonify(error=quota[0]), quota[1]
-    if not _CONVERT_SLOTS.acquire(blocking=False):
-        return jsonify(error="Сервер занят конвертациями, попробуйте через минуту"), 503
+    with _INFLIGHT_LOCK:
+        if owner in _INFLIGHT:
+            return jsonify(error="Предыдущая конвертация ещё идёт"), 429
+        if not _CONVERT_SLOTS.acquire(blocking=False):
+            return jsonify(error="Сервер занят конвертациями, попробуйте через минуту"), 503
+        _INFLIGHT.add(owner)
     try:
         cfg = config_from_form(request.form.get("config"))
         midi_id = request.form.get("midi_id")
@@ -358,17 +365,19 @@ def convert():
                 return jsonify(error="Выберите MIDI-файл"), 400
             data, midi_name = upload.read(), upload.filename
         gcode, stats = convert_bytes(data, cfg)
+        payload = gcode.encode("ascii")
+        if len(payload) > MAX_GCODE_BYTES:
+            return jsonify(error="Мелодия слишком длинная для конвертации"), 413
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     except Exception:  # noqa: BLE001 - не отдаём клиенту внутренности
         app.logger.exception("Ошибка конвертации")
         return jsonify(error="Не удалось конвертировать файл"), 500
     finally:
+        with _INFLIGHT_LOCK:
+            _INFLIGHT.discard(owner)
         _CONVERT_SLOTS.release()
 
-    payload = gcode.encode("ascii")
-    if len(payload) > MAX_GCODE_BYTES:
-        return jsonify(error="Мелодия слишком длинная для конвертации"), 413
     quota = _quota_error(len(payload), owner)
     if quota:
         return jsonify(error=quota[0]), quota[1]

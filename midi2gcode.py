@@ -18,6 +18,7 @@ from __future__ import annotations
 import dataclasses
 import io
 import math
+import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -29,6 +30,9 @@ Point = Tuple[float, float, float, float]  # (время с, x, y, z)
 MAX_EVENTS = 200_000       # событий note_on/note_off
 MAX_DURATION_S = 30 * 60   # длительность мелодии, с
 MAX_POINTS = 200_000       # точек траектории (~8 МБ G-code, строка ~40 байт)
+MAX_OUTPUT_CHARS = 8 * 1024 * 1024  # накопительный лимит текста G-code
+MAX_COORD_MM = 1000.0      # модуль любой координаты стола/центра, мм
+CONVERT_DEADLINE_S = 10.0  # жёсткий предел времени одной конвертации
 MAX_MESSAGES = 100_000     # MIDI-сообщений во всех дорожках
 MAX_POLYPHONY = 16         # одновременно звучащих разных нот (голосов)
 
@@ -72,12 +76,18 @@ class Config:
             v = getattr(self, f.name)
             if isinstance(v, float) and not math.isfinite(v):
                 raise ValueError(f"Параметр {f.name} должен быть конечным числом")
-        if not (0 < self.steps_ab <= 10_000 and 0 < self.steps_z <= 10_000):
-            raise ValueError("Шагов на мм: допустимо от 0 до 10000")
-        if not (0 < self.freq_min <= self.freq_max <= 100_000):
-            raise ValueError("Частота Z: допустимо от 0 до 100000 Гц")
-        if not (0 < self.max_xy_speed <= 1000 and 0 < self.max_z_speed <= 1000):
-            raise ValueError("Лимиты скорости: допустимо от 0 до 1000 мм/с")
+        # Нижние границы нужны: иначе скорость мотора может стать 0,
+        # и сдвиг на октаву (while v < lo: v *= 2) не завершится
+        if not (1 <= self.steps_ab <= 10_000 and 1 <= self.steps_z <= 10_000):
+            raise ValueError("Шагов на мм: допустимо от 1 до 10000")
+        if not (1 <= self.freq_min <= self.freq_max <= 100_000):
+            raise ValueError("Частота Z: допустимо от 1 до 100000 Гц")
+        if not (0.1 <= self.max_xy_speed <= 1000 and 0.1 <= self.max_z_speed <= 1000):
+            raise ValueError("Лимиты скорости: допустимо от 0.1 до 1000 мм/с")
+        for name in ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max",
+                     "center_x", "center_y", "center_z"):
+            if abs(getattr(self, name)) > MAX_COORD_MM:
+                raise ValueError(f"Координата {name} вне ±{MAX_COORD_MM:.0f} мм")
         if self.feed_max > 100_000:
             raise ValueError("Скорость X/Y (feed_max) не может быть больше 100000 мм/мин")
         if min(self.steps_ab, self.steps_z) <= 0:
@@ -86,7 +96,7 @@ class Config:
             raise ValueError("Лимиты скорости должны быть больше 0")
         if self.freq_min <= 0 or self.freq_max < self.freq_min:
             raise ValueError("Неверный диапазон частот")
-        if self.feed_min <= 0 or self.feed_max < self.feed_min:
+        if self.feed_min < 1 or self.feed_max < self.feed_min:
             raise ValueError("Неверный диапазон скорости X/Y")
         if self.feed_max / 60.0 > self.max_xy_speed:
             raise ValueError("Скорость X/Y (feed_max) выше лимита мотора A/B")
@@ -195,6 +205,7 @@ class _Motion:
     """
 
     def __init__(self, cfg: Config) -> None:
+        self.deadline = time.monotonic() + CONVERT_DEADLINE_S
         self.cfg = cfg
         self.x, self.y, self.z = cfg.center_x, cfg.center_y, cfg.center_z
         self.va = self.vb = self.vz = 0.0
@@ -250,6 +261,8 @@ class _Motion:
     def _record(self) -> None:
         if len(self.points) > MAX_POINTS:
             raise ValueError("Траектория слишком длинная для конвертации")
+        if not len(self.points) & 1023 and time.monotonic() > self.deadline:
+            raise ValueError("Конвертация заняла слишком много времени")
         point = (self.now, self.x, self.y, self.z)
         if self.points and abs(self.points[-1][0] - self.now) < 1e-12:
             self.points[-1] = point
@@ -321,7 +334,9 @@ def simulate(events: List[tuple], cfg: Config) -> List[Point]:
     motion = _Motion(cfg)
     active: List[Tuple[int, int]] = []  # (нота, канал) звучащих нот
     last_on: Optional[float] = None
-    for t, kind, note, ch in events:
+    for i, (t, kind, note, ch) in enumerate(events):
+        if not i & 1023 and time.monotonic() > motion.deadline:
+            raise ValueError("Конвертация заняла слишком много времени")
         motion.advance(t)
         flip = False
         if kind == "on":
@@ -356,6 +371,7 @@ def build_gcode(points: List[Point], cfg: Config) -> List[str]:
     if cfg.spreadcycle:
         lines += [s.format(1) for s in tmc]
     eps = 1e-3
+    total = sum(len(line) + 1 for line in lines)  # накопительный размер текста
     for _, x, y, z in points:
         if not (cfg.x_min - eps <= x <= cfg.x_max + eps
                 and cfg.y_min - eps <= y <= cfg.y_max + eps
@@ -367,10 +383,14 @@ def build_gcode(points: List[Point], cfg: Config) -> List[str]:
             continue
         dist = math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2 + (z1 - z0) ** 2)
         if dist < 1e-6:
-            lines.append(f"G4 P{round(dt * 1000)}")
+            line = f"G4 P{round(dt * 1000)}"
         else:
             feed = max(dist / dt * 60.0, 1.0)
-            lines.append(f"G1 X{x1:.3f} Y{y1:.3f} Z{z1:.3f} F{feed:.1f}")
+            line = f"G1 X{x1:.3f} Y{y1:.3f} Z{z1:.3f} F{feed:.1f}"
+        lines.append(line)
+        total += len(line) + 1
+        if total > MAX_OUTPUT_CHARS:
+            raise ValueError("G-code получился слишком большим")
     if cfg.spreadcycle:
         lines += [s.format(0) for s in tmc]
     return lines
