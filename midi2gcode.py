@@ -204,8 +204,8 @@ class _Motion:
     каждого мотора сохраняется, поэтому тон не меняется.
     """
 
-    def __init__(self, cfg: Config) -> None:
-        self.deadline = time.monotonic() + CONVERT_DEADLINE_S
+    def __init__(self, cfg: Config, deadline: Optional[float] = None) -> None:
+        self.deadline = deadline if deadline is not None else time.monotonic() + CONVERT_DEADLINE_S
         self.cfg = cfg
         self.x, self.y, self.z = cfg.center_x, cfg.center_y, cfg.center_z
         self.va = self.vb = self.vz = 0.0
@@ -330,8 +330,8 @@ def read_events(source, cfg: Config) -> Tuple[List[tuple], int]:
     return events, notes
 
 
-def simulate(events: List[tuple], cfg: Config) -> List[Point]:
-    motion = _Motion(cfg)
+def simulate(events: List[tuple], cfg: Config, deadline: Optional[float] = None) -> List[Point]:
+    motion = _Motion(cfg, deadline)
     active: List[Tuple[int, int]] = []  # (нота, канал) звучащих нот
     last_on: Optional[float] = None
     for i, (t, kind, note, ch) in enumerate(events):
@@ -396,7 +396,7 @@ def build_gcode(points: List[Point], cfg: Config) -> List[str]:
     return lines
 
 
-def _convert(source, cfg: Optional[Config]) -> Tuple[List[str], Stats]:
+def _convert(source, cfg: Optional[Config], deadline: Optional[float] = None) -> Tuple[List[str], Stats]:
     cfg = cfg or Config()
     cfg.validate()
     events, notes = read_events(source, cfg)
@@ -404,7 +404,7 @@ def _convert(source, cfg: Optional[Config]) -> Tuple[List[str], Stats]:
         raise ValueError("В MIDI-файле нет нот (с учётом фильтра ударных)")
     pitches = [e[2] for e in events if e[1] == "on"]
     low_max, mid_max = note_bands(pitches)
-    points = simulate(events, cfg)
+    points = simulate(events, cfg, deadline)
     lines = build_gcode(points, cfg)
     moves = sum(1 for line in lines if line.startswith("G1 X"))
     stats = Stats(lines=len(lines), moves=moves, duration=points[-1][0], notes=notes,
@@ -420,10 +420,16 @@ def convert_file(in_path: str, out_path: str, cfg: Optional[Config] = None) -> S
 
 
 def convert_bytes(data: bytes, cfg: Optional[Config] = None) -> Tuple[str, Stats]:
-    """Конвертирует содержимое MIDI-файла в текст G-code без записи на диск."""
+    """Конвертирует содержимое MIDI-файла в текст G-code без записи на диск.
+
+    Дедлайн отсчитывается от начала, то есть включает разбор MIDI.
+    """
+    deadline = time.monotonic() + CONVERT_DEADLINE_S
     try:
         mid = mido.MidiFile(file=io.BytesIO(data))
     except (OSError, EOFError, ValueError, KeyError, IndexError) as exc:
         raise ValueError(f"Не удалось разобрать MIDI-файл: {exc}") from exc
-    lines, stats = _convert(mid, cfg)
+    if time.monotonic() > deadline:
+        raise ValueError("Конвертация заняла слишком много времени")
+    lines, stats = _convert(mid, cfg, deadline)
     return "\n".join(lines) + "\n", stats

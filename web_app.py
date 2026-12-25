@@ -22,6 +22,7 @@ import re
 import stat
 import tempfile
 import threading
+from contextlib import contextmanager
 import time
 import uuid
 
@@ -51,9 +52,33 @@ MAX_GCODE_BYTES = int(os.environ.get("SKYMIDI_MAX_GCODE_BYTES", 8 * 1024 * 1024)
 _KIND_EXT = {"midi": ".mid", "gcode": ".gcode"}
 # Сколько конвертаций одновременно держат память (G-code строится целиком)
 _CONVERT_SLOTS = threading.BoundedSemaphore(int(os.environ.get("SKYMIDI_CONVERT_SLOTS", 2)))
-# Клиенты, у которых сейчас идёт конвертация: не больше одной на клиента
+# Клиенты, у которых сейчас идёт тяжёлая работа: не больше одной на клиента
 _INFLIGHT: set = set()
 _INFLIGHT_LOCK = threading.Lock()
+
+
+class _Busy(Exception):
+    def __init__(self, msg: str, code: int):
+        super().__init__(msg)
+        self.msg = msg
+        self.code = code
+
+
+@contextmanager
+def _work_slot(owner: str):
+    """Общий шлюз для разбора MIDI и конвертации: слот + один запрос на клиента."""
+    with _INFLIGHT_LOCK:
+        if owner in _INFLIGHT:
+            raise _Busy("Предыдущая операция ещё идёт", 429)
+        if not _CONVERT_SLOTS.acquire(blocking=False):
+            raise _Busy("Сервер занят, попробуйте через минуту", 503)
+        _INFLIGHT.add(owner)
+    try:
+        yield
+    finally:
+        with _INFLIGHT_LOCK:
+            _INFLIGHT.discard(owner)
+        _CONVERT_SLOTS.release()
 # Секрет для хеширования владельцев: ID клиентов в хранилище не видны и не обратимы
 _OWNER_KEY = os.urandom(32)
 # В проде задаётся systemd (StateDirectory). Без переменной берём случайный
@@ -289,14 +314,18 @@ def upload_midi():
     data = upload.read()
     if not data.startswith(b"MThd"):
         return jsonify(error="Файл не похож на MIDI"), 400
-    try:  # полная проверка до сохранения: мусор на диск не пишем
-        mido.MidiFile(file=io.BytesIO(data))
-    except Exception:  # noqa: BLE001 - любой сбой разбора = не MIDI
-        return jsonify(error="Не удалось разобрать MIDI-файл"), 400
     owner = _client_key()
     quota = _quota_error(len(data), owner)
     if quota:
         return jsonify(error=quota[0]), quota[1]
+    try:
+        with _work_slot(owner):
+            try:  # полная проверка до сохранения: мусор на диск не пишем
+                mido.MidiFile(file=io.BytesIO(data))
+            except Exception:  # noqa: BLE001 - любой сбой разбора = не MIDI
+                return jsonify(error="Не удалось разобрать MIDI-файл"), 400
+    except _Busy as busy:
+        return jsonify(error=busy.msg), busy.code
 
     item_id = uuid.uuid4().hex
     name = _safe_name(upload.filename, "midi") + ".mid"
@@ -348,12 +377,15 @@ def convert():
     quota = _quota_error(0, owner)
     if quota:
         return jsonify(error=quota[0]), quota[1]
-    with _INFLIGHT_LOCK:
-        if owner in _INFLIGHT:
-            return jsonify(error="Предыдущая конвертация ещё идёт"), 429
-        if not _CONVERT_SLOTS.acquire(blocking=False):
-            return jsonify(error="Сервер занят конвертациями, попробуйте через минуту"), 503
-        _INFLIGHT.add(owner)
+    try:
+        with _work_slot(owner):
+            return _convert_request(owner)
+    except _Busy as busy:
+        return jsonify(error=busy.msg), busy.code
+
+
+def _convert_request(owner: str):
+    """Тело конвертации; вызывается только внутри _work_slot."""
     try:
         cfg = config_from_form(request.form.get("config"))
         midi_id = request.form.get("midi_id")
@@ -365,6 +397,7 @@ def convert():
                 return jsonify(error="Выберите MIDI-файл"), 400
             data, midi_name = upload.read(), upload.filename
         gcode, stats = convert_bytes(data, cfg)
+        # Кодирование и проверку размера делаем внутри слота: текст в памяти до записи
         payload = gcode.encode("ascii")
         if len(payload) > MAX_GCODE_BYTES:
             return jsonify(error="Мелодия слишком длинная для конвертации"), 413
@@ -373,10 +406,6 @@ def convert():
     except Exception:  # noqa: BLE001 - не отдаём клиенту внутренности
         app.logger.exception("Ошибка конвертации")
         return jsonify(error="Не удалось конвертировать файл"), 500
-    finally:
-        with _INFLIGHT_LOCK:
-            _INFLIGHT.discard(owner)
-        _CONVERT_SLOTS.release()
 
     quota = _quota_error(len(payload), owner)
     if quota:

@@ -271,6 +271,16 @@ class WebApiTests(unittest.TestCase):
         finally:
             midi2gcode.CONVERT_DEADLINE_S = old
 
+    def test_upload_parse_uses_the_same_gate(self):
+        owner_key = None
+        with web_app.app.test_request_context("/", environ_base={"REMOTE_ADDR": "127.0.0.1"}):
+            owner_key = web_app._client_key()
+        web_app._INFLIGHT.add(owner_key)
+        try:
+            self.assertEqual(self.upload().status_code, 429)
+        finally:
+            web_app._INFLIGHT.discard(owner_key)
+
     def test_convert_releases_slot(self):
         before = web_app._CONVERT_SLOTS._value
         self.assertEqual(self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)])).status_code, 201)
