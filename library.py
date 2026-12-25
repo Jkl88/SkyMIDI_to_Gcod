@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import stat
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -23,6 +24,9 @@ MAX_FILE_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", 256 * 1024))
 # Общий предел библиотеки: защита диска от заполнения
 MAX_LIBRARY_FILES = int(os.environ.get("SKYMIDI_LIBRARY_MAX_FILES", 500))
 MAX_LIBRARY_BYTES = int(os.environ.get("SKYMIDI_LIBRARY_MAX_BYTES", 200 * 1024 * 1024))
+# Предел одного пользователя: меньше общего, чтобы один аккаунт не забил библиотеку
+MAX_USER_FILES = int(os.environ.get("SKYMIDI_USER_MAX_FILES", 100))
+MAX_USER_BYTES = int(os.environ.get("SKYMIDI_USER_MAX_BYTES", 20 * 1024 * 1024))
 
 SHARED = "shared"
 MINE = "mine"
@@ -133,31 +137,45 @@ def read_item(item_id: str, user_id: Optional[int]) -> Optional[Tuple[bytes, str
         return f.read(), name
 
 
+class QuotaExceeded(Exception):
+    def __init__(self, msg: str, code: int):
+        super().__init__(msg)
+        self.msg = msg
+        self.code = code
+
+
+# Проверка квоты и запись идут под одной блокировкой: параллельные загрузки не обходят лимит
+_WRITE_LOCK = threading.Lock()
+
+
 def write_upload(user_id: int, raw_name: str, data: bytes) -> str:
-    """Сохраняет загрузку пользователя под уникальным именем. Возвращает имя файла."""
+    """Сохраняет загрузку пользователя под уникальным именем. Возвращает имя файла.
+
+    Бросает QuotaExceeded, если лимит пользователя или библиотеки исчерпан.
+    """
     ensure_dirs(user_id)
     base = safe_name(raw_name, "midi")
-    for i in range(1, 1000):
-        name = f"{base}.mid" if i == 1 else f"{base}-{i}.mid"
-        try:
-            # O_EXCL: существующий файл не перезаписываем; O_NOFOLLOW: не пишем через symlink
-            fd = os.open(os.path.join(user_dir(user_id), name),
-                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
-        except FileExistsError:
-            continue
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        return name
+    with _WRITE_LOCK:
+        err = quota_error(len(data), user_id)
+        if err:
+            raise QuotaExceeded(*err)
+        for i in range(1, 1000):
+            name = f"{base}.mid" if i == 1 else f"{base}-{i}.mid"
+            try:
+                # O_EXCL: существующий файл не перезаписываем; O_NOFOLLOW: не пишем через symlink
+                fd = os.open(os.path.join(user_dir(user_id), name),
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+            except FileExistsError:
+                continue
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            return name
     raise ValueError("Слишком много файлов с таким именем")
 
 
-def _usage() -> Tuple[int, int]:
-    """(число файлов, байт) по всей библиотеке: общие и папки пользователей."""
+def _usage(dirs: List[str]) -> Tuple[int, int]:
+    """(число файлов, байт) в указанных папках."""
     count = total = 0
-    dirs = [LIBRARY_DIR]
-    users_root = os.path.join(LIBRARY_DIR, _USERS_SUBDIR)
-    if os.path.isdir(users_root):
-        dirs += [os.path.join(users_root, d) for d in os.listdir(users_root)]
     for dirpath in dirs:
         if not os.path.isdir(dirpath):
             continue
@@ -168,11 +186,21 @@ def _usage() -> Tuple[int, int]:
     return count, total
 
 
-def quota_error(new_bytes: int) -> Optional[Tuple[str, int]]:
-    """Ошибка (текст, код), если библиотека не может принять ещё файл."""
-    count, used = _usage()
+def _all_dirs() -> List[str]:
+    users_root = os.path.join(LIBRARY_DIR, _USERS_SUBDIR)
+    users = [os.path.join(users_root, d) for d in os.listdir(users_root)] if os.path.isdir(users_root) else []
+    return [LIBRARY_DIR] + users
+
+
+def quota_error(new_bytes: int, user_id: Optional[int] = None) -> Optional[Tuple[str, int]]:
+    """Ошибка (текст, код), если нельзя принять ещё файл: лимит пользователя или библиотеки."""
+    count, used = _usage(_all_dirs())
     if count >= MAX_LIBRARY_FILES or used + new_bytes > MAX_LIBRARY_BYTES:
         return "Библиотека заполнена. Удалите ненужные файлы.", 507
+    if user_id is not None:
+        u_count, u_used = _usage([user_dir(user_id)])
+        if u_count >= MAX_USER_FILES or u_used + new_bytes > MAX_USER_BYTES:
+            return "У вас заполнено место в библиотеке. Удалите ненужные файлы.", 507
     return None
 
 

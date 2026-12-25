@@ -454,6 +454,13 @@ class AuthFlowTests(_DbBase):
         self.assertEqual(a.get("/api/auth/me").status_code, 200)
         self.assertEqual(b.get("/api/auth/me").status_code, 200)
 
+    def test_admin_refresh_lifetime_is_capped(self):
+        self.login(14, "boss", role="admin")
+        with db.connect() as conn:
+            row = conn.execute("SELECT extract(epoch FROM refresh_expires_at - created_at) AS life "
+                               "FROM sessions").fetchone()
+        self.assertLessEqual(row["life"], auth.ADMIN_REFRESH_TTL_S + 60)
+
     def test_tokens_are_stored_hashed(self):
         c = self.login(13)
         token = c.get_cookie(auth.COOKIE_SESSION).value
@@ -569,6 +576,27 @@ class LibraryTests(_DbBase):
             self.assertEqual(self.upload(self.login(41), "d.mid").status_code, 201)
         finally:
             web_app.MAX_UPLOADS_PER_CLIENT = old
+
+    def test_per_user_quota_does_not_block_others(self):
+        old = library.MAX_USER_FILES
+        library.MAX_USER_FILES = 2
+        try:
+            a, b = self.login(44), self.login(45)
+            self.assertEqual(self.upload(a, "a.mid").status_code, 201)
+            self.assertEqual(self.upload(a, "b.mid").status_code, 201)
+            self.assertEqual(self.upload(a, "c.mid").status_code, 507)
+            self.assertEqual(self.upload(b, "d.mid").status_code, 201)
+        finally:
+            library.MAX_USER_FILES = old
+
+    def test_per_user_byte_quota(self):
+        old = library.MAX_USER_BYTES
+        library.MAX_USER_BYTES = 100
+        try:
+            c = self.login(46)
+            self.assertEqual(self.upload(c, "big.mid", data=b"MThd" + b"x" * 200).status_code, 507)
+        finally:
+            library.MAX_USER_BYTES = old
 
     def test_library_file_quota(self):
         old = library.MAX_LIBRARY_FILES

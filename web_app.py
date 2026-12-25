@@ -425,7 +425,8 @@ def oauthsky_callback():
     try:
         with db.connect() as conn:
             user = auth.upsert_user(conn, oauth_user)
-            session, refresh = auth.issue_session(conn, user["id"], request.headers.get("User-Agent", ""), _client_ip())
+            session, refresh = auth.issue_session(conn, user["id"], request.headers.get("User-Agent", ""), _client_ip(),
+                                                    is_admin=user["is_admin"])
     except Exception:  # noqa: BLE001
         log.exception("Не удалось сохранить вход")
         return _login_failed("server_error")
@@ -516,7 +517,7 @@ def library_upload():
     budget = _upload_budget_error(budget_key, len(data))
     if budget:
         return jsonify(error=budget[0]), budget[1]
-    quota = library.quota_error(len(data))
+    quota = library.quota_error(len(data), user["id"])
     if quota:
         return jsonify(error=quota[0]), quota[1]
     owner = _client_key()
@@ -532,6 +533,8 @@ def library_upload():
         return jsonify(error=busy.msg), busy.code
     try:
         name = library.write_upload(user["id"], upload.filename, data)
+    except library.QuotaExceeded as exc:
+        return jsonify(error=exc.msg), exc.code
     except ValueError as exc:
         return jsonify(error=str(exc)), 409
     _record_upload(budget_key, len(data))

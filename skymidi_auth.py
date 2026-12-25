@@ -25,7 +25,11 @@ COOKIE_REFRESH = "skymidi_refresh"
 COOKIE_STATE = "skymidi_oauth"
 COOKIE_PATH_STATE = "/api/auth/oauthsky"
 SESSION_TTL_S = 15 * 60
-REFRESH_TTL_S = 30 * 24 * 3600
+# Обновление сессии не проверяет блокировку и роль в OAuthSky, поэтому срок ограничен:
+# заблокированный пользователь потеряет доступ не позже чем через REFRESH_TTL_S,
+# а админ с понижённой ролью - через ADMIN_REFRESH_TTL_S (роль перечитывается при новом входе).
+REFRESH_TTL_S = int(os.environ.get("SKYMIDI_REFRESH_TTL_S", 7 * 24 * 3600))
+ADMIN_REFRESH_TTL_S = int(os.environ.get("SKYMIDI_ADMIN_REFRESH_TTL_S", 24 * 3600))
 STATE_TTL_S = 600
 # Запрос к OAuthSky не должен висеть дольше этого
 HTTP_TIMEOUT_S = 10
@@ -129,15 +133,16 @@ def upsert_user(conn, oauth_user: Dict[str, Any]) -> Dict[str, Any]:
     return _public(row)
 
 
-def issue_session(conn, user_id: int, user_agent: str, ip: str) -> Tuple[str, str]:
+def issue_session(conn, user_id: int, user_agent: str, ip: str, is_admin: bool = False) -> Tuple[str, str]:
     """Новая пара сессия + refresh для устройства. Остальные устройства не трогаем."""
     session, refresh = new_token(), new_token()
+    refresh_ttl = ADMIN_REFRESH_TTL_S if is_admin else REFRESH_TTL_S
     conn.execute(
         """
         INSERT INTO sessions (user_id, session_hash, refresh_hash, expires_at, refresh_expires_at, user_agent, ip)
         VALUES (%s, %s, %s, now() + make_interval(secs => %s), now() + make_interval(secs => %s), %s, %s)
         """,
-        (user_id, _hash(session), _hash(refresh), SESSION_TTL_S, REFRESH_TTL_S,
+        (user_id, _hash(session), _hash(refresh), SESSION_TTL_S, refresh_ttl,
          user_agent[:300], ip[:64]),
     )
     return session, refresh
