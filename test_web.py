@@ -559,6 +559,145 @@ class AccountTests(_DbBase):
         self.assertEqual(a.get("/api/auth/me").status_code, 200)
 
 
+class QrStateTests(unittest.TestCase):
+    """Подпись state для QR: только наш сервер может его выдать, и он живёт ограниченное время."""
+
+    CFG = {"client_secret": "s3cret", "client_id": "c", "redirect_uri": "https://m/cb", "internal_url": "http://x"}
+
+    @unittest.skipUnless(HAS_FLASK, "нужен Flask")
+    def test_roundtrip(self):
+        st = auth.make_qr_state(self.CFG, "/x")
+        payload = auth.read_qr_state(self.CFG, st)
+        self.assertTrue(payload["qr"])
+        self.assertEqual(payload["rt"], "/x")
+
+    @unittest.skipUnless(HAS_FLASK, "нужен Flask")
+    def test_tampered_or_foreign_rejected(self):
+        st = auth.make_qr_state(self.CFG)
+        body, sig = st.rsplit(".", 1)
+        self.assertIsNone(auth.read_qr_state(self.CFG, body + "." + "0" * len(sig)))
+        self.assertIsNone(auth.read_qr_state({**self.CFG, "client_secret": "other"}, st))
+        self.assertIsNone(auth.read_qr_state(self.CFG, "не-state"))
+        self.assertIsNone(auth.read_qr_state(self.CFG, ""))
+
+    @unittest.skipUnless(HAS_FLASK, "нужен Flask")
+    def test_expired_rejected(self):
+        old = auth.QR_STATE_TTL_S
+        auth.QR_STATE_TTL_S = -5
+        try:
+            st = auth.make_qr_state(self.CFG)
+        finally:
+            auth.QR_STATE_TTL_S = old
+        self.assertIsNone(auth.read_qr_state(self.CFG, st))
+
+
+@unittest.skipUnless(HAS_FLASK, "нужен Flask")
+class QrLoginTests(_DbBase):
+    """QR-вход: устройство B входит без cookie, кабинет показывает QR и статус."""
+
+    def setUp(self):
+        super().setUp()
+        self._old_secret = os.environ.get("SKYMIDI_OAUTHSKY_SERVICE_SECRET")
+        os.environ["SKYMIDI_OAUTHSKY_SERVICE_SECRET"] = "svc-secret"
+        self.calls = []
+
+    def tearDown(self):
+        if self._old_secret is None:
+            os.environ.pop("SKYMIDI_OAUTHSKY_SERVICE_SECRET", None)
+        else:
+            os.environ["SKYMIDI_OAUTHSKY_SERVICE_SECRET"] = self._old_secret
+        super().tearDown()
+
+    def fake_service(self, status="pending"):
+        def create(cfg, oid, state):
+            self.calls.append(("create", oid))
+            return {"id": 7, "qr_image_data_url": "data:image/png;base64,AAAA",
+                    "expires_at": "2099-01-01T00:00:30Z", "ttl_seconds": 30,
+                    "login_url": "https://oauth.test/qr-login?token=SECRET"}
+        def stat(cfg, oid, link_id):
+            self.calls.append(("status", oid, link_id))
+            return status
+        self._old = (auth.create_qr_link, auth.qr_link_status)
+        auth.create_qr_link, auth.qr_link_status = create, stat
+
+    def restore(self):
+        auth.create_qr_link, auth.qr_link_status = self._old
+
+    def test_device_b_logs_in_without_cookie(self):
+        cfg = auth.oauth_config()
+        st = auth.make_qr_state(cfg, "/")
+        c = web_app.app.test_client()  # другой браузер: без cookie состояния
+        old = auth.exchange_code
+        auth.exchange_code = lambda cfg, code: {"id": 77, "login": "phone", "role": "user"}
+        try:
+            r = c.get(f"/api/auth/oauthsky/callback?code=abc&state={st}")
+        finally:
+            auth.exchange_code = old
+        self.assertEqual(r.status_code, 302)
+        self.assertIn("oauthsky=1", r.headers["Location"])
+        self.assertEqual(c.get("/api/auth/me").get_json()["login"], "phone")
+
+    def test_forged_qr_state_rejected(self):
+        cfg = auth.oauth_config()
+        st = auth.make_qr_state(cfg)
+        forged = st.rsplit(".", 1)[0] + ".deadbeef"
+        r = web_app.app.test_client().get(f"/api/auth/oauthsky/callback?code=abc&state={forged}")
+        self.assertIn("oauthsky_error=invalid_state", r.headers["Location"])
+
+    def test_create_qr_shows_image_and_hides_token(self):
+        c = self.login(60, "owner")
+        self.fake_service()
+        try:
+            r = c.post("/api/account/qr")
+        finally:
+            self.restore()
+        self.assertEqual(r.status_code, 200)
+        body = r.get_json()
+        self.assertEqual(body["qr_image_data_url"], "data:image/png;base64,AAAA")
+        self.assertNotIn("login_url", body)
+        self.assertNotIn("SECRET", r.get_data(as_text=True))
+        self.assertEqual(self.calls[0], ("create", 60))  # oauthsky_user_id текущего пользователя
+
+    def test_status_uses_own_link_owner(self):
+        c = self.login(61, "owner")
+        self.fake_service("missing")
+        try:
+            r = c.get("/api/account/qr/7")
+        finally:
+            self.restore()
+        self.assertEqual(r.get_json()["status"], "missing")
+        self.assertEqual(self.calls[0], ("status", 61, 7))
+
+    def test_qr_unavailable_without_service_secret(self):
+        os.environ.pop("SKYMIDI_OAUTHSKY_SERVICE_SECRET", None)
+        c = self.login(62, "owner")
+        self.assertEqual(c.post("/api/account/qr").status_code, 503)
+
+    def test_anonymous_cannot_create_qr(self):
+        self.assertEqual(web_app.app.test_client().post("/api/account/qr").status_code, 401)
+        self.assertEqual(web_app.app.test_client().get("/api/account/qr/1").status_code, 401)
+
+    def test_service_request_sends_secret_only_to_internal_url(self):
+        seen = {}
+        class R:
+            status_code = 200
+            def json(self):
+                return {"status": "pending"}
+        def fake_request(method, url, json=None, headers=None, timeout=None):
+            seen.update(url=url, headers=headers, method=method)
+            return R()
+        cfg = auth.oauth_config()
+        old = auth.requests.request
+        auth.requests.request = fake_request
+        try:
+            self.assertEqual(auth.qr_link_status(cfg, 5, 9), "pending")
+        finally:
+            auth.requests.request = old
+        self.assertTrue(seen["url"].startswith("http://127.0.0.1:1/api/service/users/5/qr-login-links/9"))
+        self.assertEqual(seen["headers"]["X-Service-Admin-Secret"], "svc-secret")
+        self.assertEqual(seen["method"], "GET")
+
+
 class SettingsTests(_DbBase):
     def test_settings_saved_and_merged(self):
         c = self.login(20)

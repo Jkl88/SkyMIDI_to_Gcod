@@ -84,6 +84,7 @@ sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
    ```
    SKYMIDI_OAUTHSKY_CLIENT_ID=...
    SKYMIDI_OAUTHSKY_CLIENT_SECRET=...
+   SKYMIDI_OAUTHSKY_SERVICE_SECRET=...   # тот же SERVICE_ADMIN_SECRET, что в .env OAuthSky (для QR в кабинете)
    ```
 3. `sudo systemctl restart skymidi`. Кнопка «Войти через SkyKraft» появится в шапке.
 
@@ -121,6 +122,8 @@ PostgreSQL, база `skymidi`, роль `skymidi`. Таблицы создаю�
 - `GET /api/account` — профиль, список активных устройств (`current` у текущего браузера), ссылка на портал (QR-вход и сессии OAuthSky). Вход обязателен.
 - `DELETE /api/account/sessions/<id>` — завершить устройство; если это текущий браузер, он тоже выходит.
 - `POST /api/account/sessions/revoke-others` — завершить все устройства, кроме текущего.
+- `POST /api/account/qr` — QR для входа на другом устройстве (картинка `qr_image_data_url`, срок `expires_at`). Выдаёт OAuthSky через service API; нужен `SKYMIDI_OAUTHSKY_SERVICE_SECRET` (совпадает с `SERVICE_ADMIN_SECRET` OAuthSky). Без него кнопка отвечает 503.
+- `GET /api/account/qr/<id>` — статус: `pending`, `expired` или `missing` (отсканирован на другом устройстве).
 - `GET /api/library` — список `{files: [{id, name, scope, size, modified, can_delete}]}`, вход обязателен. `id` вида `shared/имя.mid` или `mine/имя.mid`.
 - `POST /api/library` — загрузка в свою папку (multipart `midi`), вход обязателен.
 - `DELETE /api/library?id=...` — удаление; 403 для общих файлов не админа.

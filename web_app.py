@@ -418,12 +418,18 @@ def oauthsky_callback():
         saved = json.loads(request.cookies.get(auth.COOKIE_STATE, "") or "{}")
     except ValueError:
         return _login_failed("invalid_state")
-    # Сравниваем state из cookie и из запроса: иначе code можно подсунуть чужой
-    expected = saved.get("s") if isinstance(saved, dict) else None
     received = request.args.get("state", "")
-    if (not isinstance(expected, str) or not expected or not received
-            or not hmac.compare_digest(expected.encode("utf-8"), received.encode("utf-8"))):
-        return _login_failed("invalid_state")
+    # QR-вход: устройство B без cookie, достаточно подписанного state от нашего сервера
+    qr_payload = auth.read_qr_state(cfg, received)
+    if qr_payload is not None:
+        return_to_raw = qr_payload.get("rt")
+    else:
+        # Обычный вход: state из cookie и из запроса должны совпадать, иначе code можно подсунуть чужой
+        expected = saved.get("s") if isinstance(saved, dict) else None
+        if (not isinstance(expected, str) or not expected or not received
+                or not hmac.compare_digest(expected.encode("utf-8"), received.encode("utf-8"))):
+            return _login_failed("invalid_state")
+        return_to_raw = saved.get("rt")
     code = request.args.get("code", "")
     if not code:
         return _login_failed("no_code")
@@ -440,7 +446,7 @@ def oauthsky_callback():
     except Exception:  # noqa: BLE001
         log.exception("Не удалось сохранить вход")
         return _login_failed("server_error")
-    return_to = auth.safe_return_to(saved.get("rt"))
+    return_to = auth.safe_return_to(return_to_raw)
     sep = "&" if "?" in return_to else "?"
     resp = redirect(f"{return_to}{sep}oauthsky=1", code=302)
     _set_session_cookies(resp, session, refresh)
@@ -469,6 +475,50 @@ def auth_logout():
 
 
 # ---------- Личный кабинет ----------
+
+def _oauthsky_user_id(user_id: int) -> Optional[int]:
+    with db.connect() as conn:
+        row = conn.execute("SELECT oauthsky_user_id FROM users WHERE id = %s", (user_id,)).fetchone()
+    return row["oauthsky_user_id"] if row else None
+
+
+@app.post("/api/account/qr")
+def account_qr_create():
+    """QR для входа на другом устройстве. Картинку показываем в кабинете, без перехода на портал."""
+    user, err = _require_user()
+    if err:
+        return err
+    cfg = auth.oauth_config()
+    if cfg is None or not cfg["service_secret"]:
+        return jsonify(error="QR-вход пока недоступен"), 503
+    oid = _oauthsky_user_id(user["id"])
+    if not oid:
+        return jsonify(error="Аккаунт не связан с SkyKraft"), 409
+    try:
+        link = auth.create_qr_link(cfg, oid, auth.make_qr_state(cfg, "/"))
+    except auth.AuthError as exc:
+        log.warning("Не удалось создать QR: %s", exc)
+        return jsonify(error="Не удалось создать QR, попробуйте позже"), 502
+    # login_url (с токеном в открытом виде) наружу не отдаём: в картинке он уже есть
+    return jsonify(id=link.get("id"), qr_image_data_url=link.get("qr_image_data_url"),
+                   expires_at=link.get("expires_at"), ttl_seconds=link.get("ttl_seconds"))
+
+
+@app.get("/api/account/qr/<int:link_id>")
+def account_qr_status(link_id: int):
+    user, err = _require_user()
+    if err:
+        return err
+    cfg = auth.oauth_config()
+    oid = _oauthsky_user_id(user["id"]) if cfg else None
+    if cfg is None or not oid or not cfg["service_secret"]:
+        return jsonify(error="QR-вход пока недоступен"), 503
+    try:
+        status = auth.qr_link_status(cfg, oid, link_id)
+    except auth.AuthError as exc:
+        log.warning("Не удалось проверить QR: %s", exc)
+        return jsonify(error="Не удалось проверить QR"), 502
+    return jsonify(status=status)
 
 def _current_session_hash() -> str:
     """Хеш сессии текущего браузера. После обновления берём новую пару из g.new_tokens."""

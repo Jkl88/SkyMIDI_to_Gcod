@@ -11,9 +11,13 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
+import json
 import os
 import secrets
+import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
@@ -55,6 +59,8 @@ def oauth_config() -> Optional[Dict[str, str]]:
         "client_id": client_id,
         "client_secret": secret,
         "redirect_uri": redirect,
+        # Служебный секрет нужен только для QR-входа в кабинете; без него кабинет работает без QR
+        "service_secret": (env.get("SKYMIDI_OAUTHSKY_SERVICE_SECRET") or "").strip(),
     }
 
 
@@ -234,3 +240,77 @@ def revoke_other_sessions(conn, user_id: int, keep_hash: str) -> int:
         (user_id, keep_hash),
     )
     return cur.rowcount
+
+
+# ---------- QR-вход (выдаёт OAuthSky по service API) ----------
+
+QR_STATE_TTL_S = 600
+
+
+def _qr_key(cfg: Dict[str, str]) -> bytes:
+    """Ключ подписи state для QR, производный от секрета клиента: отдельный от cookie-состояний."""
+    return hmac.new(cfg["client_secret"].encode("utf-8"), b"skymidi-qr-state", hashlib.sha256).digest()
+
+
+def make_qr_state(cfg: Dict[str, str], return_to: str = "/") -> str:
+    """State для QR. Его создаёт только наш сервер для вошедшего пользователя.
+
+    На устройстве B, куда сканируют QR, cookie нет, поэтому state подписан: проверяем подпись и срок.
+    """
+    payload = {"n": secrets.token_hex(8), "exp": int(time.time()) + QR_STATE_TTL_S,
+               "rt": return_to[:512], "qr": True}
+    body = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii").rstrip("=")
+    sig = hmac.new(_qr_key(cfg), body.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{body}.{sig}"
+
+
+def read_qr_state(cfg: Dict[str, str], state: str) -> Optional[Dict[str, Any]]:
+    """Полезная нагрузка QR-state, если подпись верна и срок не истёк, иначе None."""
+    if not state or "." not in state:
+        return None
+    body, sig = state.rsplit(".", 1)
+    expected = hmac.new(_qr_key(cfg), body.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        return None
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("qr") is not True:
+        return None
+    if int(payload.get("exp") or 0) < int(time.time()):
+        return None
+    return payload
+
+
+def _service_request(cfg: Dict[str, str], method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Запрос к service API OAuthSky. Секрет уходит только во внутренний адрес."""
+    if not cfg.get("service_secret"):
+        raise AuthError("служебный секрет OAuthSky не задан")
+    try:
+        resp = requests.request(method, f"{cfg['internal_url']}{path}", json=body,
+                                headers={"X-Service-Admin-Secret": cfg["service_secret"]},
+                                timeout=HTTP_TIMEOUT_S)
+    except requests.RequestException as exc:
+        raise AuthError(f"сеть: {exc.__class__.__name__}") from exc
+    if resp.status_code not in (200, 201):
+        raise AuthError(f"service API ответил {resp.status_code}")
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise AuthError("service API прислал не JSON") from exc
+    if not isinstance(data, dict):
+        raise AuthError("service API прислал неожиданный ответ")
+    return data
+
+
+def create_qr_link(cfg: Dict[str, str], oauthsky_user_id: int, state: str) -> Dict[str, Any]:
+    """QR для входа на другом устройстве: картинка, срок, id для опроса статуса."""
+    return _service_request(cfg, "POST", f"/api/service/users/{int(oauthsky_user_id)}/qr-login-links",
+                            {"client_id": cfg["client_id"], "redirect_uri": cfg["redirect_uri"], "state": state})
+
+
+def qr_link_status(cfg: Dict[str, str], oauthsky_user_id: int, link_id: int) -> str:
+    """pending | expired | missing (missing = QR уже использован на другом устройстве)."""
+    data = _service_request(cfg, "GET", f"/api/service/users/{int(oauthsky_user_id)}/qr-login-links/{int(link_id)}/status")
+    return str(data.get("status", ""))

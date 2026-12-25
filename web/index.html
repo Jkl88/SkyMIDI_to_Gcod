@@ -176,10 +176,15 @@
           <div class="card">
             <div class="card-head">
               <svg class="ico-head blue" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-target"/></svg>
-              <h2>Вход по QR и аккаунт SkyKraft</h2>
+              <h2>Вход на другом устройстве</h2>
             </div>
-            <p class="muted small">QR-вход, пароль и все сессии SkyKraft управляются на портале OAuthSky.</p>
-            <a class="btn btn-blue" id="accPortal" href="#" target="_blank" rel="noopener">Открыть портал SkyKraft</a>
+            <p class="muted small">Покажите QR здесь и отсканируйте его телефоном или другим компьютером: вход без пароля. Код действует 30 секунд.</p>
+            <button type="button" class="btn btn-blue" id="accQrBtn">Показать QR для входа</button>
+            <div class="acc-qr" id="accQrPanel" hidden>
+              <img id="accQrImg" alt="QR для входа" width="220" height="220" />
+              <p class="muted" id="accQrStatus"></p>
+            </div>
+            <p class="muted small acc-portal-line">Пароль и управление аккаунтом SkyKraft: <a id="accPortal" href="#" target="_blank" rel="noopener">портал OAuthSky</a></p>
           </div>
         </section>
 

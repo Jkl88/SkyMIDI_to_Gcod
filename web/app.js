@@ -96,6 +96,7 @@
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.id === "tab-" + name));
     closeTip();
     if (name === "account") loadAccount();
+    else stopQr();
   }
 
   // ---------- Сообщения и статус ----------
@@ -208,7 +209,7 @@
     $("#accSince").textContent = fmtDate(p.created_at);
     $("#accLastLogin").textContent = fmtDate(p.last_login_at);
     const portal = $("#accPortal");
-    portal.hidden = !data.portal_url;
+    portal.closest("p").hidden = !data.portal_url;
     if (data.portal_url) portal.href = data.portal_url;
     renderSessions(data.sessions);
   }
@@ -250,6 +251,72 @@
       message(err.message, "error");
     }
   }
+
+  // ---------- QR-вход на другом устройстве (картинка и статус приходят из нашего сервера) ----------
+  let qrTimer = null;
+  let qrLinkId = null;
+  let qrExpires = 0;
+
+  function stopQr() {
+    clearTimeout(qrTimer);
+    qrTimer = null;
+    qrLinkId = null;
+  }
+
+  function setQrStatus(text) {
+    $("#accQrStatus").textContent = text;
+  }
+
+  async function createQr() {
+    stopQr();
+    const btn = $("#accQrBtn");
+    btn.disabled = true;
+    try {
+      const resp = await fetch("/api/account/qr", { method: "POST" });
+      if (resp.status === 401) return sessionLost();
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || `Ошибка сервера (${resp.status})`);
+      qrLinkId = data.id;
+      qrExpires = Date.parse(data.expires_at) || Date.now() + (data.ttl_seconds || 30) * 1000;
+      $("#accQrImg").src = data.qr_image_data_url;
+      $("#accQrPanel").hidden = false;
+      btn.textContent = "Новый QR";
+      qrPoll();
+    } catch (err) {
+      message(err.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function qrPoll() {
+    if (qrLinkId === null) return;
+    const left = Math.max(0, Math.round((qrExpires - Date.now()) / 1000));
+    try {
+      const resp = await fetch(`/api/account/qr/${qrLinkId}`);
+      if (resp.status === 401) return sessionLost();
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || `Ошибка сервера (${resp.status})`);
+      if (data.status === "missing") {
+        setQrStatus("Вход выполнен на другом устройстве");
+        stopQr();
+        return;
+      }
+      if (data.status === "expired" || left === 0) {
+        setQrStatus("QR истёк. Создайте новый");
+        stopQr();
+        return;
+      }
+      setQrStatus(`Ожидание сканирования… осталось ${left} с`);
+    } catch (err) {
+      setQrStatus(err.message);
+      stopQr();
+      return;
+    }
+    qrTimer = setTimeout(qrPoll, 2000);
+  }
+
+  $("#accQrBtn").addEventListener("click", createQr);
 
   $("#accRevokeOthers").addEventListener("click", async () => {
     if (!window.confirm("Завершить вход на всех остальных устройствах?")) return;
