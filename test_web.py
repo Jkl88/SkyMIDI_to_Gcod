@@ -175,7 +175,8 @@ class AnonymousWebTests(_Base):
     def test_auth_disabled_without_database(self):
         old = os.environ.pop("SKYMIDI_DB_URL", None)
         try:
-            self.assertEqual(self.client.get("/api/auth/config").get_json(), {"enabled": False})
+            self.assertEqual(self.client.get("/api/auth/config").get_json(),
+                             {"enabled": False, "logout_url": None})
             r = self.client.get("/api/auth/oauthsky/callback?code=abc&state=x")
             self.assertIn("oauthsky_error=disabled", r.headers["Location"])
         finally:
@@ -335,6 +336,22 @@ class AnonymousWebTests(_Base):
         for bad in ("//evil.example", "https://evil.example", "/\\evil", "/ok\r\nSet-Cookie: x", "relative"):
             self.assertEqual(auth.safe_return_to(bad), "/", bad)
         self.assertEqual(auth.safe_return_to("/cabinet?x=1"), "/cabinet?x=1")
+
+    def test_config_offers_oauthsky_logout(self):
+        if not TEST_DB_URL:
+            self.skipTest("нужна SKYMIDI_TEST_DB_URL")
+        old = os.environ.get("SKYMIDI_DB_URL")
+        os.environ["SKYMIDI_DB_URL"] = TEST_DB_URL
+        try:
+            cfg = self.client.get("/api/auth/config").get_json()
+        finally:
+            if old is None:
+                os.environ.pop("SKYMIDI_DB_URL", None)
+            else:
+                os.environ["SKYMIDI_DB_URL"] = old
+        self.assertTrue(cfg["enabled"])
+        self.assertEqual(cfg["logout_url"],
+                         "https://oauth.test/logout?return_to=https%3A%2F%2Fmidi.test%2F")
 
     def test_oauth_start_redirects_to_authorize_with_state(self):
         r = self.client.get("/api/auth/oauthsky/start?return_to=/")

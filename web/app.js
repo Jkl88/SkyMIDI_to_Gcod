@@ -143,9 +143,11 @@
     hint.textContent = state.user ? "" : "Войдите, чтобы настройки сохранялись";
   }
 
+  // Выход: отзываем нашу сессию и закрываем сессию OAuthSky, иначе вход войдёт под тем же пользователем
+  let logoutUrl = null;
   async function logoutUser() {
     try { await fetch("/api/auth/logout", { method: "POST" }); } catch (_) { /* всё равно выходим в интерфейсе */ }
-    location.href = "/";
+    location.href = logoutUrl || "/";
   }
 
   // Сессия истекла на сервере: переключаем интерфейс в режим гостя
@@ -683,7 +685,9 @@
   async function init() {
     let enabled = false;
     try {
-      enabled = !!(await (await fetch("/api/auth/config")).json()).enabled;
+      const cfg = await (await fetch("/api/auth/config")).json();
+      enabled = !!cfg.enabled;
+      logoutUrl = cfg.logout_url || null;
     } catch (_) { /* вход недоступен: остаётся конвертер для всех */ }
     try {
       state.defaults = await (await fetch("/api/defaults")).json();

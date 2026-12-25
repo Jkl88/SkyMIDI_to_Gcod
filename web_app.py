@@ -27,6 +27,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from typing import Any, Dict, Optional, Tuple
+from urllib.parse import urlencode, urlsplit
 
 from flask import Flask, Response, g, jsonify, redirect, request, send_from_directory
 from psycopg.types.json import Jsonb
@@ -372,7 +373,16 @@ def defaults():
 
 @app.get("/api/auth/config")
 def auth_config():
-    return jsonify(enabled=auth.oauth_config() is not None and db.db_url() is not None)
+    cfg = auth.oauth_config()
+    enabled = cfg is not None and db.db_url() is not None
+    # Выход закрывает и сессию OAuthSky, иначе следующий вход войдёт под тем же пользователем.
+    # Возврат на наш сайт OAuthSky разрешит только если origin добавлен в service_public_origins.
+    logout_url = None
+    if enabled:
+        origin = urlsplit(cfg["redirect_uri"])
+        back = f"{origin.scheme}://{origin.netloc}/"
+        logout_url = f"{cfg['url']}/logout?{urlencode({'return_to': back})}"
+    return jsonify(enabled=enabled, logout_url=logout_url)
 
 
 @app.get("/api/auth/oauthsky/start")
