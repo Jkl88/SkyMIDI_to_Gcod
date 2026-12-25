@@ -188,6 +188,34 @@ class WebApiTests(unittest.TestCase):
             }, content_type="multipart/form-data")
             self.assertEqual(r.status_code, 400, raw)
 
+    def test_per_client_limit(self):
+        old = web_app.MAX_FILES_PER_CLIENT
+        web_app.MAX_FILES_PER_CLIENT = 2
+        try:
+            self.assertEqual(self.upload().status_code, 201)
+            self.assertEqual(self.upload().status_code, 201)
+            self.assertEqual(self.upload().status_code, 429)
+            # другой клиент (другой X-Real-IP через Caddy) не задет
+            r = self.client.post("/api/midi", headers={"X-Real-IP": "203.0.113.7"}, data={
+                "midi": (io.BytesIO(midi_bytes([(0.0, 1.0, 69, 0)])), "b.mid"),
+            }, content_type="multipart/form-data")
+            self.assertEqual(r.status_code, 201)
+        finally:
+            web_app.MAX_FILES_PER_CLIENT = old
+
+    def test_total_byte_budget(self):
+        old = web_app.MAX_STORED_BYTES
+        web_app.MAX_STORED_BYTES = 10
+        try:
+            self.assertEqual(self.upload().status_code, 503)
+        finally:
+            web_app.MAX_STORED_BYTES = old
+
+    def test_broken_midi_with_header_is_not_stored(self):
+        r = self.upload(data=b"MThd" + b"\x00" * 4 + b"garbage" * 5)
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(os.listdir(self.tmp), [])
+
     def test_oversized_upload_is_413(self):
         old = web_app.app.config["MAX_CONTENT_LENGTH"]
         web_app.app.config["MAX_CONTENT_LENGTH"] = 100
@@ -196,6 +224,50 @@ class WebApiTests(unittest.TestCase):
             self.assertEqual(r.status_code, 413)
         finally:
             web_app.app.config["MAX_CONTENT_LENGTH"] = old
+
+
+@unittest.skipUnless(HAS_FLASK, "нужен Flask (pip install -r requirements-web.txt)")
+class StorageSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self._old_dir = web_app.DATA_DIR
+        self.base = tempfile.mkdtemp()
+
+    def tearDown(self):
+        web_app.DATA_DIR = self._old_dir
+
+    def test_world_readable_dir_is_refused(self):
+        d = os.path.join(self.base, "open")
+        os.mkdir(d, 0o755)
+        web_app.DATA_DIR = d
+        with self.assertRaises(RuntimeError):
+            web_app._ensure_dir()
+
+    def test_symlinked_dir_is_refused(self):
+        real = os.path.join(self.base, "real")
+        os.mkdir(real, 0o700)
+        link = os.path.join(self.base, "link")
+        os.symlink(real, link)
+        web_app.DATA_DIR = link
+        with self.assertRaises(RuntimeError):
+            web_app._ensure_dir()
+
+    def test_write_does_not_follow_symlink(self):
+        web_app.DATA_DIR = tempfile.mkdtemp()
+        target = os.path.join(self.base, "victim.txt")
+        with open(target, "w") as f:
+            f.write("keep")
+        link = os.path.join(web_app.DATA_DIR, "x.mid")
+        os.symlink(target, link)
+        with self.assertRaises(OSError):
+            web_app._write_private(link, b"overwrite")
+        with open(target) as f:
+            self.assertEqual(f.read(), "keep")
+
+    def test_default_dir_is_private_and_unique(self):
+        # без переменной окружения каталог создаётся через mkdtemp (0700)
+        d = web_app.DATA_DIR
+        self.assertTrue(os.path.basename(d).startswith("skymidi-"))
+        self.assertEqual(os.stat(d).st_mode & 0o777, 0o700)
 
 
 if __name__ == "__main__":
