@@ -281,6 +281,11 @@ class WebApiTests(unittest.TestCase):
         finally:
             web_app._INFLIGHT.discard(owner_key)
 
+    def test_parse_deadline_interrupts_reading(self):
+        from midi2gcode import ConvertTimeout, parse_midi
+        with self.assertRaises(ConvertTimeout):
+            parse_midi(midi_bytes([(0.0, 1.0, 69, 0)]), time.monotonic() - 1.0)
+
     def test_convert_releases_slot(self):
         before = web_app._CONVERT_SLOTS._value
         self.assertEqual(self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)])).status_code, 201)

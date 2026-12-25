@@ -26,13 +26,12 @@ from contextlib import contextmanager
 import time
 import uuid
 
-import mido
 from typing import Any, Dict, Optional, Tuple
 
 from flask import Flask, Response, jsonify, request, send_from_directory
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from midi2gcode import Config, Stats, convert_bytes
+from midi2gcode import CONVERT_DEADLINE_S, Config, ConvertTimeout, Stats, convert_bytes, parse_midi
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "web")
@@ -321,7 +320,9 @@ def upload_midi():
     try:
         with _work_slot(owner):
             try:  # полная проверка до сохранения: мусор на диск не пишем
-                mido.MidiFile(file=io.BytesIO(data))
+                parse_midi(data, time.monotonic() + CONVERT_DEADLINE_S)
+            except ConvertTimeout as exc:
+                return jsonify(error=str(exc)), 400
             except Exception:  # noqa: BLE001 - любой сбой разбора = не MIDI
                 return jsonify(error="Не удалось разобрать MIDI-файл"), 400
     except _Busy as busy:

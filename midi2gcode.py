@@ -419,17 +419,45 @@ def convert_file(in_path: str, out_path: str, cfg: Optional[Config] = None) -> S
     return stats
 
 
+class ConvertTimeout(ValueError):
+    """Превышен дедлайн конвертации (в том числе во время разбора MIDI)."""
+
+
+class _DeadlineIO(io.BytesIO):
+    """BytesIO, чтение которого прерывается после дедлайна.
+
+    mido читает файл через read(), поэтому разбор останавливается на ближайшем
+    чтении, а не после полного прохода.
+    """
+
+    def __init__(self, data: bytes, deadline: float) -> None:
+        super().__init__(data)
+        self._deadline = deadline
+
+    def read(self, size: Optional[int] = -1) -> bytes:
+        if time.monotonic() > self._deadline:
+            raise ConvertTimeout("Конвертация заняла слишком много времени")
+        return super().read(size)
+
+
+def parse_midi(data: bytes, deadline: float) -> mido.MidiFile:
+    """Разбирает MIDI с дедлайном. Ошибки формата -> ValueError."""
+    try:
+        return mido.MidiFile(file=_DeadlineIO(data, deadline))
+    except ConvertTimeout:
+        raise
+    except (OSError, EOFError, ValueError, KeyError, IndexError) as exc:
+        raise ValueError(f"Не удалось разобрать MIDI-файл: {exc}") from exc
+
+
 def convert_bytes(data: bytes, cfg: Optional[Config] = None) -> Tuple[str, Stats]:
     """Конвертирует содержимое MIDI-файла в текст G-code без записи на диск.
 
     Дедлайн отсчитывается от начала, то есть включает разбор MIDI.
     """
     deadline = time.monotonic() + CONVERT_DEADLINE_S
-    try:
-        mid = mido.MidiFile(file=io.BytesIO(data))
-    except (OSError, EOFError, ValueError, KeyError, IndexError) as exc:
-        raise ValueError(f"Не удалось разобрать MIDI-файл: {exc}") from exc
+    mid = parse_midi(data, deadline)
     if time.monotonic() > deadline:
-        raise ValueError("Конвертация заняла слишком много времени")
+        raise ConvertTimeout("Конвертация заняла слишком много времени")
     lines, stats = _convert(mid, cfg, deadline)
     return "\n".join(lines) + "\n", stats
