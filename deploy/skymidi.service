@@ -11,10 +11,10 @@ Group=sky
 WorkingDirectory=/mnt/home/SkyMIDI_to_Gcode
 Environment=PYTHONUNBUFFERED=1
 Environment=MAX_UPLOAD_BYTES=262144
-Environment=SKYMIDI_DATA_DIR=/var/lib/skymidi
+Environment=SKYMIDI_LIBRARY_DIR=/var/lib/skymidi/library
 Environment=SKYMIDI_TTL_S=1800
 ExecStart=/usr/bin/python3 -m waitress --listen=127.0.0.1:8101 --threads=4 web_app:app
-# /var/lib/skymidi: временные MIDI и G-code (очистка по TTL в приложении)
+# /var/lib/skymidi/library: библиотека MIDI (файлы не удаляются автоматически)
 StateDirectory=skymidi
 StateDirectoryMode=0700
 Restart=on-failure

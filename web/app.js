@@ -38,8 +38,6 @@
   const NUMERIC = [...LEFT, ...RIGHT].map((f) => f.key);
   const BOOL = OPTIONS.map((o) => o.key);
   const MAX_UPLOAD = 256 * 1024;
-  const LIST_KEY = "skymidi.midis";
-  const LIST_LIMIT = 20;
   const POLL_MS = 300;
   const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -66,8 +64,9 @@
   // ---------- Состояние ----------
   const state = {
     defaults: {},
-    midi: null,     // { id, name, size } — выбранный файл
-    gcode: null,    // { id, name } — готовый файл на сервере
+    library: [],    // файлы из папки на сервере: { id, name, size, modified }
+    midi: null,     // выбранный для конвертации: { source: "library", name } или { source: "file", name, file }
+    gcode: null,    // готовый результат: { job_id, name }
     busy: false,    // идёт конвертация или скачивание
     job: null,      // { id, cfgKey } — текущее фоновое задание
     kind: "",       // последний тип сообщения: "", "ok", "error"
@@ -82,10 +81,6 @@
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.id === "tab-" + name));
     closeTip();
   }
-  $("#gearBtn").addEventListener("click", () => {
-    showTab("converter");
-    document.querySelector(".params-card").scrollIntoView({ behavior: "smooth", block: "start" });
-  });
 
   // ---------- Сообщения и статус ----------
   function message(text, kind = "") {
@@ -103,81 +98,74 @@
     pill.lastElementChild.textContent = error ? "Ошибка" : state.busy ? "Конвертация…" : "Готов к работе";
   }
 
-  // ---------- Список MIDI (хранится в браузере, сами файлы — на сервере) ----------
-  function loadList() {
-    try { return JSON.parse(localStorage.getItem(LIST_KEY) || "[]"); } catch (_) { return []; }
-  }
-  function saveList(list) {
-    localStorage.setItem(LIST_KEY, JSON.stringify(list.slice(0, LIST_LIMIT)));
-  }
-  function addToList(item) {
-    const list = loadList().filter((x) => x.id !== item.id);
-    list.unshift({ id: item.id, name: item.name, size: item.size, added: Date.now() });
-    saveList(list);
-  }
-  function removeFromList(id) {
-    saveList(loadList().filter((x) => x.id !== id));
-  }
-
-  // Файлы старше 30 мин удаляются на сервере: убираем их и из списка
-  async function pruneList() {
-    const list = loadList();
-    const alive = [];
-    for (const item of list) {
-      try {
-        const r = await fetch(`/api/midi/${item.id}`);
-        if (r.status !== 404) alive.push(item);
-      } catch (_) {
-        alive.push(item);
-      }
+  // ---------- Библиотека: список берётся с сервера при каждом открытии ----------
+  async function loadLibrary() {
+    try {
+      const resp = await fetch("/api/library");
+      if (!resp.ok) throw new Error(`Ошибка сервера (${resp.status})`);
+      const data = await resp.json();
+      state.library = data.files || [];
+    } catch (err) {
+      message(err.message, "error");
     }
-    if (alive.length !== list.length) saveList(alive);
-    if (state.midi && !alive.some((x) => x.id === state.midi.id)) state.midi = null;
     renderList();
-    renderConverter();
   }
 
-  // ---------- Загрузка MIDI ----------
-  async function uploadMidi(file) {
-    if (!file) return null;
+  // Загрузка на вкладке «MIDI-файлы»: файл попадает в папку библиотеки на сервере
+  async function uploadToLibrary(file) {
+    if (!file) return;
     if (file.size > MAX_UPLOAD) {
       message(`Файл больше ${MAX_UPLOAD / 1024} КБ`, "error");
-      return null;
+      return;
     }
     const body = new FormData();
     body.append("midi", file, file.name);
     message("Загружаем файл…");
     try {
-      const resp = await fetch("/api/midi", { method: "POST", body });
+      const resp = await fetch("/api/library", { method: "POST", body });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(data.error || `Ошибка сервера (${resp.status})`);
-      const item = { id: data.id, name: data.name, size: data.size };
-      addToList(item);
-      message("");
-      return item;
+      message(`Добавлено в библиотеку: ${data.name}`, "ok");
     } catch (err) {
       message(err.message, "error");
-      return null;
     }
+    await loadLibrary();
   }
 
-  async function selectMidi(item) {
+  // ---------- Выбор файла для конвертации ----------
+  async function selectLibrary(name) {
     if (state.busy) {
       message("Дождитесь окончания конвертации", "error");
       return;
     }
     await dropGcode();
-    state.midi = item;
+    state.midi = { source: "library", name };
     message("");
     renderConverter();
-    renderList();
   }
 
+  // Файл с компьютера не загружается на сервер: он хранится только в браузере до конвертации
+  async function selectLocalFile(file) {
+    if (state.busy) {
+      message("Дождитесь окончания конвертации", "error");
+      return;
+    }
+    if (file.size > MAX_UPLOAD) {
+      message(`Файл больше ${MAX_UPLOAD / 1024} КБ`, "error");
+      return;
+    }
+    await dropGcode();
+    state.midi = { source: "file", name: file.name, file };
+    message("");
+    renderConverter();
+  }
+
+  // Удаляем результат на сервере, если он больше не нужен
   async function dropGcode() {
     if (!state.gcode) return;
-    const id = state.gcode.id;
+    const id = state.gcode.job_id;
     state.gcode = null;
-    try { await fetch(`/api/gcode/${id}`, { method: "DELETE" }); } catch (_) { /* истечёт сам */ }
+    try { await fetch(`/api/jobs/${id}`, { method: "DELETE" }); } catch (_) { /* истечёт сам */ }
   }
 
   // Параметры или файл изменились: готовый G-code больше не актуален
@@ -225,35 +213,22 @@
     btn.style.setProperty("--p", String(v));
   }
 
-  // ---------- Список MIDI-файлов ----------
+  // ---------- Список библиотеки: только просмотр и выбор, удалять — на сервере ----------
   function renderList() {
     const ul = $("#midiList");
     ul.textContent = "";
-    const list = loadList();
-    $("#midiEmpty").hidden = list.length > 0;
-    for (const item of list) {
-      const when = new Date(item.added).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
-      const convert = el("button", { type: "button", className: "btn btn-blue btn-small", textContent: "Конвертировать", disabled: state.busy });
+    $("#midiEmpty").hidden = state.library.length > 0;
+    for (const item of state.library) {
+      const when = new Date(item.modified * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+      const convert = el("button", { type: "button", className: "btn btn-blue btn-small", textContent: "Конвертировать" });
       convert.addEventListener("click", async () => {
-        await selectMidi(item);
-        if (state.midi && state.midi.id === item.id) showTab("converter");
-      });
-      const del = el("button", { type: "button", className: "btn-danger", textContent: "×", title: "Удалить с сервера", "aria-label": "Удалить " + item.name });
-      del.addEventListener("click", async () => {
-        try { await fetch(`/api/midi/${item.id}`, { method: "DELETE" }); } catch (_) { /* не критично */ }
-        removeFromList(item.id);
-        if (state.midi && state.midi.id === item.id) {
-          state.midi = null;
-          await dropGcode();
-        }
-        renderList();
-        renderConverter();
+        await selectLibrary(item.name);
+        if (state.midi && state.midi.name === item.name) showTab("converter");
       });
       ul.append(el("li", {}, [
         el("span", { className: "midi-name", textContent: item.name, title: item.name }),
         el("span", { className: "midi-meta", textContent: `${(item.size / 1024).toFixed(1)} КБ · ${when}` }),
         convert,
-        del,
       ]));
     }
   }
@@ -384,30 +359,26 @@
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeTip(); });
   window.addEventListener("resize", closeTip);
 
-  // ---------- Выбор файла на вкладке «Конвертер» ----------
+  // ---------- Выбор файла на вкладке «Конвертер» (только в браузере) ----------
   $("#pickBtn").addEventListener("click", () => $("#midiInput").click());
   $("#midiInput").addEventListener("change", async (e) => {
-    const item = await uploadMidi(e.target.files[0]);
+    const file = e.target.files[0];
     e.target.value = "";
-    if (item) {
-      renderList();
-      await selectMidi(item);
-    }
+    if (file) await selectLocalFile(file);
   });
 
-  // ---------- Загрузка на вкладке «MIDI-файлы» ----------
+  // ---------- Загрузка на вкладке «MIDI-файлы» (в библиотеку на сервере) ----------
   $("#uploadBtn").addEventListener("click", () => $("#uploadInput").click());
   $("#uploadInput").addEventListener("change", async (e) => {
-    await uploadMidi(e.target.files[0]);
+    const file = e.target.files[0];
     e.target.value = "";
-    renderList();
+    await uploadToLibrary(file);
   });
   const zone = $("#uploadZone");
   ["dragenter", "dragover"].forEach((ev) => zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.add("dragover"); }));
   ["dragleave", "drop"].forEach((ev) => zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.remove("dragover"); }));
   zone.addEventListener("drop", async (e) => {
-    await uploadMidi(e.dataTransfer.files[0]);
-    renderList();
+    await uploadToLibrary(e.dataTransfer.files[0]);
   });
 
   // ---------- Конвертация: кнопка-прогресс → «Скачать G-code» ----------
@@ -427,8 +398,12 @@
       return;
     }
     const body = new FormData();
-    body.append("midi_id", state.midi.id);
     body.append("config", JSON.stringify(config));
+    if (state.midi.source === "library") {
+      body.append("library", state.midi.name);
+    } else {
+      body.append("midi", state.midi.file, state.midi.name);
+    }
 
     state.busy = true;
     setProgress(0);
@@ -438,11 +413,10 @@
       const resp = await fetch("/api/convert", { method: "POST", body });
       const data = await resp.json().catch(() => ({}));
       if (resp.status !== 202) {
-        if (resp.status === 404 || /истёк/.test(data.error || "")) {
-          // Файл уже удалён сервером: убираем его из списка
-          removeFromList(state.midi.id);
+        if (state.midi.source === "library" && /библиотек/.test(data.error || "")) {
+          // Файла уже нет в папке: обновляем список
           state.midi = null;
-          renderList();
+          await loadLibrary();
         }
         throw new Error(data.error || `Ошибка сервера (${resp.status})`);
       }
@@ -485,13 +459,18 @@
     try { current = JSON.stringify(collectConfig()); } catch (_) { current = null; }
     if (current !== job.cfgKey) {
       message("Параметры изменились во время конвертации. Нажмите «Конвертировать» ещё раз.", "error");
+      await dropGcodeById(job.id);
       return;
     }
-    state.gcode = { id: view.id, name: view.name };
+    state.gcode = { job_id: job.id, name: view.name };
     const s = view.stats;
     message(`Готово: нот ${s.notes}, строк ${s.lines}, движений ${s.moves}, длительность ${s.duration} с. ` +
             "Нажмите «Скачать G-code».", "ok");
     renderConverter();
+  }
+
+  async function dropGcodeById(jobId) {
+    try { await fetch(`/api/jobs/${jobId}`, { method: "DELETE" }); } catch (_) { /* истечёт сам */ }
   }
 
   function finishBusy() {
@@ -505,7 +484,7 @@
     state.busy = true;
     renderConverter();
     try {
-      const resp = await fetch(`/api/gcode/${gc.id}`);
+      const resp = await fetch(`/api/jobs/${gc.job_id}/gcode`);
       if (!resp.ok) {
         state.gcode = null;
         throw new Error("Файл уже скачан или истёк. Конвертируйте заново.");
@@ -513,7 +492,7 @@
       const blob = await resp.blob();
       triggerDownload(blob, gc.name);
       state.gcode = null;
-      message(`Скачано: ${gc.name}. Файл удалён с сервера.`, "ok");
+      message(`Скачано: ${gc.name}`, "ok");
     } catch (err) {
       message(err.message, "error");
     } finally {
@@ -539,8 +518,7 @@
     }
     buildForm();
     renderConverter();
-    renderList();
-    pruneList();
+    loadLibrary();
   }
   init();
 })();

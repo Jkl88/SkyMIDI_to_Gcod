@@ -61,16 +61,18 @@ sudo cp deploy/caddy/midi.conf /etc/caddy/sites/
 sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
 ```
 
-Хранение: загруженные MIDI и готовый G-code лежат во временном каталоге (`SKYMIDI_DATA_DIR`, на сервере `/var/lib/skymidi`) под случайными ID. Файлы старше 30 минут удаляются при каждом запросе к API, G-code удаляется сразу после скачивания.
+Хранение:
+- **Библиотека** — папка `SKYMIDI_LIBRARY_DIR` (на сервере `/var/lib/skymidi/library`, локально `midi_library/`). Список берётся с диска при каждом открытии вкладки «MIDI-файлы», поэтому файл, положенный в папку вручную, сразу виден. Удаляется только вручную, автоматической очистки нет. Кнопки удаления в интерфейсе нет.
+- **Конвертер** — MIDI, который не загружен в библиотеку, на диск не пишется: файл отправляется на сервер на время конвертации. Готовый G-code хранится в памяти сервера до скачивания, но не дольше 30 минут (`SKYMIDI_TTL_S`), затем удаляется.
 
 API:
 
-- `POST /api/midi` — загрузка MIDI (multipart `midi`), ответ `{id, name, size}`
-- `GET /api/midi/<id>` — метаданные, 404 если файл истёк
-- `POST /api/convert` — поля `midi_id` (или файл `midi`) и `config` (JSON с параметрами `Config`, в том числе `start_gcode` и `end_gcode`), ответ `202 {job_id}`
-- `GET /api/jobs/<job_id>` — `{status: running|done|error, progress}`; при `done` добавляются `id`, `name`, `stats`; видно только тому клиенту, который запустил задание
-- `GET /api/gcode/<id>` — скачивание G-code, файл удаляется с сервера
-- `DELETE /api/midi/<id>`, `DELETE /api/gcode/<id>` — удаление вручную
+- `GET /api/library` — список файлов библиотеки `{files: [{id, name, size, modified}]}`
+- `POST /api/library` — загрузка MIDI в библиотеку (multipart `midi`), ответ `201 {id, name, size}`
+- `POST /api/convert` — поле `library` (имя файла из библиотеки) или файл `midi`, плюс `config` (JSON с параметрами `Config`, в том числе `start_gcode` и `end_gcode`); ответ `202 {job_id}`
+- `GET /api/jobs/<job_id>` — `{status: running|done|error, progress}`; при `done` добавляются `name`, `stats`; видно только тому клиенту, который запустил задание
+- `GET /api/jobs/<job_id>/gcode` — скачивание готового G-code; после скачивания результат удаляется из памяти
+- `DELETE /api/jobs/<job_id>` — отбросить результат (например, после смены параметров)
 
 Ошибки — JSON `{"error": "..."}` с кодами 400/404/413/503/500.
 

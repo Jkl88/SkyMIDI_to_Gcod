@@ -56,11 +56,6 @@ body {
 .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
 .status-pill.busy .dot { background: var(--blue); box-shadow: 0 0 10px var(--blue); animation: pulse 1s infinite; }
 .status-pill.error .dot { background: var(--red); box-shadow: 0 0 10px var(--red); }
-.gear-btn {
-  width: 48px; height: 48px; border-radius: 14px; display: grid; place-items: center; cursor: pointer;
-  background: rgba(12, 21, 52, .75); border: 1px solid var(--line); color: #cfe0ff;
-}
-.gear-btn:hover { border-color: var(--blue); color: #fff; }
 
 /* ---------- Раскладка ---------- */
 .layout { display: grid; grid-template-columns: 124px minmax(0, 1fr); gap: 16px; align-items: start; }

@@ -25,9 +25,6 @@
       </div>
       <div class="top-right">
         <div class="status-pill" id="topStatus"><span class="dot"></span><span>Готов к работе</span></div>
-        <button type="button" class="gear-btn" id="gearBtn" aria-label="Перейти к параметрам" title="Параметры">
-          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><use href="#i-gear"/></svg>
-        </button>
       </div>
     </header>
 
@@ -141,7 +138,7 @@
               </button>
               <input type="file" id="uploadInput" accept=".mid,.midi,audio/midi" hidden>
             </div>
-            <p class="muted small">Файлы хранятся на сервере 30 минут и удаляются автоматически. Список виден только в этом браузере.</p>
+            <p class="muted small">Список — это файлы из папки библиотеки на сервере. Файлы не удаляются автоматически: чтобы убрать файл, удалите его в папке на сервере.</p>
             <ul class="midi-list" id="midiList"></ul>
             <p class="muted" id="midiEmpty">Пока нет загруженных файлов.</p>
           </div>
@@ -178,7 +175,7 @@
               <li>Тихий режим: если печать остановлена кнопкой «Стоп» в середине мелодии, выполните <code>FIRMWARE_RESTART</code> или <code>SET_TMC_FIELD ... VALUE=0</code>.</li>
               <li>Ударные (канал 10) по умолчанию пропускаются.</li>
               <li>Свой G-code вставляется как есть: проверьте команды перед печатью.</li>
-              <li>MIDI и G-code хранятся на сервере не дольше 30 минут.</li>
+              <li>Файлы, которые не загружены во вкладку «MIDI-файлы», на сервер не сохраняются. Готовый G-code хранится в памяти сервера до скачивания, но не дольше 30 минут.</li>
             </ul>
           </div>
         </section>
