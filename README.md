@@ -118,6 +118,9 @@ PostgreSQL, база `skymidi`, роль `skymidi`. Таблицы создаю�
 - `GET /api/auth/me` — `{login, role, is_admin}` или 401.
 - `POST /api/auth/logout` — отзывает сессию.
 - `GET/PUT /api/settings` — настройки пользователя (частичное обновление), вход обязателен.
+- `GET /api/account` — профиль, список активных устройств (`current` у текущего браузера), ссылка на портал (QR-вход и сессии OAuthSky). Вход обязателен.
+- `DELETE /api/account/sessions/<id>` — завершить устройство; если это текущий браузер, он тоже выходит.
+- `POST /api/account/sessions/revoke-others` — завершить все устройства, кроме текущего.
 - `GET /api/library` — список `{files: [{id, name, scope, size, modified, can_delete}]}`, вход обязателен. `id` вида `shared/имя.mid` или `mine/имя.mid`.
 - `POST /api/library` — загрузка в свою папку (multipart `midi`), вход обязателен.
 - `DELETE /api/library?id=...` — удаление; 403 для общих файлов не админа.

@@ -500,6 +500,65 @@ class AuthFlowTests(_DbBase):
         self.assertNotIn(token, [r["session_hash"] for r in rows])
 
 
+class AccountTests(_DbBase):
+    """Личный кабинет: профиль, список устройств, завершение сессий."""
+
+    def sessions(self, c):
+        return c.get("/api/account").get_json()["sessions"]
+
+    def test_profile_and_portal_link(self):
+        c = self.login(50, "ivan", role="admin")
+        body = c.get("/api/account").get_json()
+        self.assertEqual(body["profile"]["login"], "ivan")
+        self.assertTrue(body["profile"]["is_admin"])
+        self.assertEqual(body["portal_url"], "https://oauth.test/lk")
+
+    def test_anonymous_has_no_account(self):
+        self.assertEqual(self.client.get("/api/account").status_code, 401)
+        self.assertEqual(self.client.post("/api/account/sessions/revoke-others").status_code, 401)
+
+    def test_current_device_is_marked(self):
+        a = self.login(51, "same")
+        b = self.login(51, "same")
+        marks = [s["current"] for s in self.sessions(b)]
+        self.assertEqual(len(marks), 2)
+        self.assertEqual(sum(marks), 1)
+        self.assertTrue(all("ip" in s and "user_agent" in s for s in self.sessions(a)))
+
+    def test_other_device_can_be_revoked(self):
+        a = self.login(52, "u")
+        b = self.login(52, "u")
+        other = [s for s in self.sessions(a) if not s["current"]][0]
+        r = a.delete(f"/api/account/sessions/{other['id']}")
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(r.get_json()["current"])
+        self.assertEqual(b.get("/api/auth/me").status_code, 401)
+        self.assertEqual(a.get("/api/auth/me").status_code, 200)
+
+    def test_revoking_own_session_signs_out_this_browser(self):
+        a = self.login(53, "u")
+        mine = [s for s in self.sessions(a) if s["current"]][0]
+        r = a.delete(f"/api/account/sessions/{mine['id']}")
+        self.assertTrue(r.get_json()["current"])
+        self.assertEqual(a.get("/api/auth/me").status_code, 401)
+
+    def test_cannot_revoke_someone_elses_session(self):
+        a = self.login(54, "owner")
+        b = self.login(55, "other")
+        theirs = [s for s in self.sessions(b) if s["current"]][0]
+        self.assertEqual(a.delete(f"/api/account/sessions/{theirs['id']}").status_code, 404)
+        self.assertEqual(b.get("/api/auth/me").status_code, 200)
+
+    def test_revoke_others_keeps_current(self):
+        a = self.login(56, "u")
+        self.login(56, "u")
+        self.login(56, "u")
+        r = a.post("/api/account/sessions/revoke-others")
+        self.assertEqual(r.get_json()["revoked"], 2)
+        self.assertEqual(len(self.sessions(a)), 1)
+        self.assertEqual(a.get("/api/auth/me").status_code, 200)
+
+
 class SettingsTests(_DbBase):
     def test_settings_saved_and_merged(self):
         c = self.login(20)

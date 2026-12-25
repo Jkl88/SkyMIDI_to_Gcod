@@ -341,3 +341,11 @@ textarea.invalid { border-color: var(--red); }
 }
 
 .midi-tags { display: flex; align-items: center; gap: 8px; min-width: 0; }
+
+/* Личный кабинет */
+.acc-dl { display: grid; grid-template-columns: max-content 1fr; gap: 10px 20px; margin: 0; font-size: 15px; }
+.acc-dl dt { color: var(--muted); }
+.acc-dl dd { margin: 0; color: #e6efff; overflow-wrap: anywhere; }
+.acc-session .sess-meta { color: var(--muted); font-size: 13px; }
+.acc-session .sess-current { color: #9cc9ff; font-size: 12px; border: 1px solid #3b5bd6; border-radius: 8px; padding: 1px 6px; margin-left: 8px; }
+#accSessions li { align-items: center; }

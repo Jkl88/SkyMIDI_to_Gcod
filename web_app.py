@@ -468,6 +468,86 @@ def auth_logout():
     return resp
 
 
+# ---------- Личный кабинет ----------
+
+def _current_session_hash() -> str:
+    """Хеш сессии текущего браузера. После обновления берём новую пару из g.new_tokens."""
+    token = g.new_tokens[0] if "new_tokens" in g else request.cookies.get(auth.COOKIE_SESSION, "")
+    return auth.token_hash(token) if token else ""
+
+
+def _portal_url() -> Optional[str]:
+    cfg = auth.oauth_config()
+    return f"{cfg['url']}/lk" if cfg else None
+
+
+def _session_out(row: Dict[str, Any]) -> Dict[str, Any]:
+    def iso(v):
+        return v.isoformat() if v else None
+    return {
+        "id": row["id"],
+        "user_agent": row["user_agent"] or "",
+        "ip": row["ip"] or "",
+        "created_at": iso(row["created_at"]),
+        "last_seen_at": iso(row["last_seen_at"]),
+        "expires_at": iso(row["refresh_expires_at"]),
+        "current": bool(row["current"]),
+    }
+
+
+@app.get("/api/account")
+def account_get():
+    user, err = _require_user()
+    if err:
+        return err
+    with db.connect() as conn:
+        profile = conn.execute(
+            "SELECT login, role, created_at, last_login_at FROM users WHERE id = %s", (user["id"],)
+        ).fetchone()
+        rows = auth.list_sessions(conn, user["id"], _current_session_hash())
+    return jsonify(
+        profile={
+            "login": profile["login"],
+            "role": profile["role"],
+            "is_admin": user["is_admin"],
+            "created_at": profile["created_at"].isoformat(),
+            "last_login_at": profile["last_login_at"].isoformat() if profile["last_login_at"] else None,
+        },
+        sessions=[_session_out(r) for r in rows],
+        # QR-вход и портальные сессии управляются на портале OAuthSky
+        portal_url=_portal_url(),
+    )
+
+
+@app.delete("/api/account/sessions/<int:session_id>")
+def account_revoke_session(session_id: int):
+    user, err = _require_user()
+    if err:
+        return err
+    keep = _current_session_hash()
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT session_hash FROM sessions WHERE id = %s AND user_id = %s", (session_id, user["id"])
+        ).fetchone()
+        if row is None or not auth.revoke_session(conn, user["id"], session_id):
+            return jsonify(error="Сессия не найдена"), 404
+    resp = jsonify(ok=True, current=row["session_hash"] == keep)
+    # Завершили сессию этого браузера: сбрасываем его cookie, как при выходе
+    if row["session_hash"] == keep:
+        _clear_auth_cookies(resp)
+    return resp
+
+
+@app.post("/api/account/sessions/revoke-others")
+def account_revoke_others():
+    user, err = _require_user()
+    if err:
+        return err
+    with db.connect() as conn:
+        count = auth.revoke_other_sessions(conn, user["id"], _current_session_hash())
+    return jsonify(revoked=count)
+
+
 # ---------- Настройки пользователя ----------
 
 @app.get("/api/settings")

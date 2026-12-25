@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import os
 import secrets
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
 import requests
@@ -196,3 +196,41 @@ def revoke(conn, token: str) -> None:
         "UPDATE sessions SET revoked = true WHERE session_hash = %s OR refresh_hash = %s",
         (_hash(token), _hash(token)),
     )
+
+
+def token_hash(token: str) -> str:
+    """Публичный хеш токена: нужен, чтобы сравнить текущую сессию браузера со строкой в базе."""
+    return _hash(token)
+
+
+def list_sessions(conn, user_id: int, keep_hash: str) -> List[Dict[str, Any]]:
+    """Активные устройства пользователя. current = True для сессии, с которой открыт кабинет."""
+    rows = conn.execute(
+        """
+        SELECT id, user_agent, ip, created_at, last_seen_at, refresh_expires_at,
+               (session_hash = %s) AS current
+        FROM sessions
+        WHERE user_id = %s AND NOT revoked AND refresh_expires_at > now()
+        ORDER BY last_seen_at DESC
+        """,
+        (keep_hash, user_id),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def revoke_session(conn, user_id: int, session_id: int) -> bool:
+    """Отзывает одно устройство. Чужие сессии не трогает: user_id обязателен в условии."""
+    cur = conn.execute(
+        "UPDATE sessions SET revoked = true WHERE id = %s AND user_id = %s AND NOT revoked",
+        (session_id, user_id),
+    )
+    return cur.rowcount == 1
+
+
+def revoke_other_sessions(conn, user_id: int, keep_hash: str) -> int:
+    """Отзывает все устройства пользователя, кроме текущего. Возвращает число отозванных."""
+    cur = conn.execute(
+        "UPDATE sessions SET revoked = true WHERE user_id = %s AND NOT revoked AND session_hash <> %s",
+        (user_id, keep_hash),
+    )
+    return cur.rowcount

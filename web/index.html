@@ -39,6 +39,10 @@
           <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><use href="#i-note"/></svg>
           <span>MIDI-файлы</span>
         </button>
+        <button class="nav-btn" data-tab="account" id="navAccount" hidden>
+          <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><use href="#i-gear"/></svg>
+          <span>Кабинет</span>
+        </button>
         <button class="nav-btn" data-tab="about">
           <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><use href="#i-doc"/></svg>
           <span>О проекте</span>
@@ -143,6 +147,39 @@
             <p class="muted small">Ваши файлы видите только вы. Общие файлы из папки библиотеки видны всем вошедшим; удалять их может только администратор. Файлы не удаляются автоматически.</p>
             <ul class="midi-list" id="midiList"></ul>
             <p class="muted" id="midiEmpty">Пока нет загруженных файлов.</p>
+          </div>
+        </section>
+
+        <!-- Личный кабинет (только для вошедших) -->
+        <section class="tab" id="tab-account">
+          <div class="card">
+            <div class="card-head">
+              <svg class="ico-head blue" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-gear"/></svg>
+              <h2>Профиль</h2>
+            </div>
+            <dl class="acc-dl">
+              <dt>Логин</dt><dd id="accLogin">—</dd>
+              <dt>Роль</dt><dd id="accRole">—</dd>
+              <dt>В SkyMIDI с</dt><dd id="accSince">—</dd>
+              <dt>Последний вход</dt><dd id="accLastLogin">—</dd>
+            </dl>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <svg class="ico-head blue" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sliders"/></svg>
+              <h2>Активные сессии</h2>
+              <button type="button" class="btn-link" id="accRevokeOthers">Завершить остальные</button>
+            </div>
+            <p class="muted small">Устройства, на которых вы вошли в SkyMIDI. Завершить можно любое, кроме текущего входа через «Выйти».</p>
+            <ul class="midi-list" id="accSessions"></ul>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <svg class="ico-head blue" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-target"/></svg>
+              <h2>Вход по QR и аккаунт SkyKraft</h2>
+            </div>
+            <p class="muted small">QR-вход, пароль и все сессии SkyKraft управляются на портале OAuthSky.</p>
+            <a class="btn btn-blue" id="accPortal" href="#" target="_blank" rel="noopener">Открыть портал SkyKraft</a>
           </div>
         </section>
 

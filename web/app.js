@@ -90,11 +90,12 @@
     btn.addEventListener("click", () => showTab(btn.dataset.tab));
   });
   function showTab(name) {
-    // Вкладка MIDI-файлов существует только для вошедших
-    if (name === "files" && !state.user) name = "converter";
+    // Вкладки MIDI-файлов и кабинета существуют только для вошедших
+    if ((name === "files" || name === "account") && !state.user) name = "converter";
     document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.id === "tab-" + name));
     closeTip();
+    if (name === "account") loadAccount();
   }
 
   // ---------- Сообщения и статус ----------
@@ -126,8 +127,11 @@
     const box = $("#authBox");
     box.textContent = "";
     if (state.user) {
+      const login = el("span", { className: "login", textContent: state.user.login, title: "Личный кабинет" });
+      login.style.cursor = "pointer";
+      login.addEventListener("click", () => showTab("account"));
       const who = el("span", { className: "auth-user" }, [
-        el("span", { className: "login", textContent: state.user.login, title: state.user.login }),
+        login,
         state.user.is_admin ? el("span", { className: "role", textContent: "админ" }) : null,
       ].filter(Boolean));
       const logout = el("button", { type: "button", className: "btn-link", textContent: "Выйти" });
@@ -138,7 +142,9 @@
         textContent: "Войти через SkyKraft" }));
     }
     $("#navFiles").hidden = !state.user;
-    if (!state.user && document.querySelector(".nav-btn.active")?.dataset.tab === "files") showTab("converter");
+    $("#navAccount").hidden = !state.user;
+    const active = document.querySelector(".nav-btn.active")?.dataset.tab;
+    if (!state.user && (active === "files" || active === "account")) showTab("converter");
     const hint = $("#saveHint");
     hint.textContent = state.user ? "" : "Войдите, чтобы настройки сохранялись";
   }
@@ -172,6 +178,92 @@
       history.replaceState(null, "", "/");
     }
   }
+
+  // ---------- Личный кабинет (только для вошедших) ----------
+  const fmtDate = (iso) => (iso ? new Date(iso).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "—");
+
+  // Короткое описание браузера: «Chrome · Windows» вместо полной строки User-Agent
+  function deviceName(ua) {
+    if (!ua) return "Неизвестное устройство";
+    const browser = /Edg\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Firefox\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : "Браузер";
+    const os = /Windows/.test(ua) ? "Windows" : /Android/.test(ua) ? "Android" : /iPhone|iPad/.test(ua) ? "iOS" : /Mac OS/.test(ua) ? "macOS" : /Linux/.test(ua) ? "Linux" : "";
+    return os ? `${browser} · ${os}` : browser;
+  }
+
+  async function loadAccount() {
+    if (!state.user) return;
+    let data;
+    try {
+      const resp = await fetch("/api/account");
+      if (resp.status === 401) return sessionLost();
+      if (!resp.ok) throw new Error(`Ошибка сервера (${resp.status})`);
+      data = await resp.json();
+    } catch (err) {
+      message(err.message, "error");
+      return;
+    }
+    const p = data.profile;
+    $("#accLogin").textContent = p.login;
+    $("#accRole").textContent = p.is_admin ? "администратор" : "пользователь";
+    $("#accSince").textContent = fmtDate(p.created_at);
+    $("#accLastLogin").textContent = fmtDate(p.last_login_at);
+    const portal = $("#accPortal");
+    portal.hidden = !data.portal_url;
+    if (data.portal_url) portal.href = data.portal_url;
+    renderSessions(data.sessions);
+  }
+
+  function renderSessions(sessions) {
+    const ul = $("#accSessions");
+    ul.textContent = "";
+    $("#accRevokeOthers").hidden = sessions.filter((s) => !s.current).length === 0;
+    for (const s of sessions) {
+      const name = el("span", { className: "midi-name", textContent: deviceName(s.user_agent) });
+      if (s.current) name.append(el("span", { className: "sess-current", textContent: "этот браузер" }));
+      const meta = el("span", { className: "sess-meta",
+        textContent: `IP ${s.ip || "—"} · вход ${fmtDate(s.created_at)} · активность ${fmtDate(s.last_seen_at)}` });
+      const info = el("span", { className: "acc-session" }, [name, el("span", { className: "midi-tags" }, [meta])]);
+      const end = el("button", { type: "button", className: "btn-danger", textContent: "×",
+        title: s.current ? "Выйти" : "Завершить сессию", "aria-label": "Завершить сессию" });
+      end.addEventListener("click", () => revokeSession(s));
+      ul.append(el("li", {}, [info, end]));
+    }
+  }
+
+  async function revokeSession(s) {
+    const msg = s.current ? "Выйти из SkyMIDI на этом устройстве?" : "Завершить вход на этом устройстве?";
+    if (!window.confirm(msg)) return;
+    try {
+      const resp = await fetch(`/api/account/sessions/${s.id}`, { method: "DELETE" });
+      if (resp.status === 401) return sessionLost();
+      if (!resp.ok) throw new Error(`Ошибка сервера (${resp.status})`);
+      const data = await resp.json();
+      if (data.current) {
+        // Это текущий браузер: интерфейс переводим в режим гостя
+        state.user = null;
+        location.href = "/";
+        return;
+      }
+      message("Сессия завершена", "ok");
+      await loadAccount();
+    } catch (err) {
+      message(err.message, "error");
+    }
+  }
+
+  $("#accRevokeOthers").addEventListener("click", async () => {
+    if (!window.confirm("Завершить вход на всех остальных устройствах?")) return;
+    try {
+      const resp = await fetch("/api/account/sessions/revoke-others", { method: "POST" });
+      if (resp.status === 401) return sessionLost();
+      if (!resp.ok) throw new Error(`Ошибка сервера (${resp.status})`);
+      const data = await resp.json();
+      message(`Завершено сессий: ${data.revoked}`, "ok");
+      await loadAccount();
+    } catch (err) {
+      message(err.message, "error");
+    }
+  });
 
   // ---------- Библиотека (только для вошедших) ----------
   async function loadLibrary() {
