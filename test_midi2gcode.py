@@ -1,3 +1,4 @@
+import time
 import math
 import os
 import re
@@ -71,6 +72,36 @@ def motor_paths(text):
         b += abs((new[0] - new[1]) - (old[0] - old[1]))
         z += abs(new[2] - old[2])
     return a, b, z
+
+
+class StructureCheckTests(unittest.TestCase):
+    def _mk(self, track):
+        import struct
+        return (b"MThd" + struct.pack(">IHHH", 6, 0, 1, 480)
+                + b"MTrk" + struct.pack(">I", len(track)) + track)
+
+    def test_long_variable_length_rejected_fast(self):
+        import time
+        from midi2gcode import parse_midi
+        data = self._mk(b"\xff" * 200_000 + b"\x7f\x90\x40\x40")
+        t = time.monotonic()
+        with self.assertRaises(ValueError):
+            parse_midi(data, time.monotonic() + 10)
+        self.assertLess(time.monotonic() - t, 1.0)
+
+    def test_cyrillic_track_name_is_accepted(self):
+        from midi2gcode import parse_midi
+        name = "Мелодия".encode("cp1251")  # байты со старшим битом
+        track = (b"\x00\xff\x03" + bytes([len(name)]) + name
+                 + b"\x00\x90\x40\x40\x60\x80\x40\x00" + b"\x00\xff\x2f\x00")
+        mid = parse_midi(self._mk(track), time.monotonic() + 10)
+        self.assertEqual(len(mid.tracks), 1)
+
+    def test_junk_rejected(self):
+        import os
+        from midi2gcode import parse_midi
+        with self.assertRaises(ValueError):
+            parse_midi(b"MThd" + b"\x00" * 10 + os.urandom(4000), time.monotonic() + 10)
 
 
 class ConverterTests(unittest.TestCase):

@@ -70,6 +70,15 @@ class ConvertBytesTests(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_FLASK, "нужен Flask (pip install -r requirements-web.txt)")
+class _Resp:
+    def __init__(self, status_code, body):
+        self.status_code = status_code
+        self._body = body
+
+    def get_json(self):
+        return self._body
+
+
 class WebApiTests(unittest.TestCase):
     def setUp(self):
         web_app.app.config["TESTING"] = True
@@ -79,6 +88,11 @@ class WebApiTests(unittest.TestCase):
         self.client = web_app.app.test_client()
 
     def tearDown(self):
+        # фоновые задания не должны перетекать в следующий тест
+        for _ in range(1000):
+            if not web_app._INFLIGHT:
+                break
+            time.sleep(0.01)
         web_app.DATA_DIR = self._old_dir
 
     def upload(self, data=None, filename="song.mid"):
@@ -86,17 +100,31 @@ class WebApiTests(unittest.TestCase):
             "midi": (io.BytesIO(data if data is not None else midi_bytes([(0.0, 1.0, 69, 0)])), filename),
         }, content_type="multipart/form-data")
 
+    def _wait(self, r):
+        """Ждёт фоновое задание и возвращает ответ в виде до-асинхронного формата."""
+        if r.status_code != 202:
+            return r
+        job_id = r.get_json()["job_id"]
+        for _ in range(500):
+            st = self.client.get(f"/api/jobs/{job_id}").get_json()
+            if st["status"] != "running":
+                break
+            time.sleep(0.01)
+        if st["status"] == "done":
+            return _Resp(201, {k: v for k, v in st.items() if k not in ("status", "progress")})
+        return _Resp(400, {"error": st.get("error", "")})
+
     def convert_by_id(self, midi_id, config=None):
         form = {"midi_id": midi_id}
         if config is not None:
             form["config"] = json.dumps(config)
-        return self.client.post("/api/convert", data=form, content_type="multipart/form-data")
+        return self._wait(self.client.post("/api/convert", data=form, content_type="multipart/form-data"))
 
     def convert_inline(self, data, config=None, filename="song.mid"):
         form = {"midi": (io.BytesIO(data), filename)}
         if config is not None:
             form["config"] = json.dumps(config)
-        return self.client.post("/api/convert", data=form, content_type="multipart/form-data")
+        return self._wait(self.client.post("/api/convert", data=form, content_type="multipart/form-data"))
 
     def test_index_served(self):
         r = self.client.get("/")
@@ -286,6 +314,28 @@ class WebApiTests(unittest.TestCase):
         with self.assertRaises(ConvertTimeout):
             parse_midi(midi_bytes([(0.0, 1.0, 69, 0)]), time.monotonic() - 1.0)
 
+    def test_job_is_visible_only_to_owner(self):
+        r = self.client.post("/api/convert", data={
+            "midi": (io.BytesIO(midi_bytes([(0.0, 1.0, 69, 0)])), "a.mid"),
+        }, content_type="multipart/form-data")
+        self.assertEqual(r.status_code, 202)
+        job_id = r.get_json()["job_id"]
+        other = self.client.get(f"/api/jobs/{job_id}", headers={"X-Real-IP": "203.0.113.9"})
+        self.assertEqual(other.status_code, 404)
+        self.assertEqual(self.client.get(f"/api/jobs/{job_id}").status_code, 200)
+
+    def test_custom_gcode_goes_first_and_last(self):
+        data = midi_bytes([(0.0, 1.0, 69, 0)])
+        text, _ = convert_bytes(data, Config(start_gcode="M117 Hello", end_gcode="M300 S440 P200"))
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "M117 Hello")
+        self.assertEqual(lines[-1], "M300 S440 P200")
+
+    def test_custom_gcode_must_be_ascii_and_short(self):
+        mid = midi_bytes([(0.0, 1.0, 69, 0)])
+        self.assertEqual(self.convert_inline(mid, config={"start_gcode": "привет"}).status_code, 400)
+        self.assertEqual(self.convert_inline(mid, config={"end_gcode": "G4 P1\n" * 1000}).status_code, 400)
+
     def test_convert_releases_slot(self):
         before = web_app._CONVERT_SLOTS._value
         self.assertEqual(self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)])).status_code, 201)
@@ -296,7 +346,8 @@ class WebApiTests(unittest.TestCase):
         web_app.MAX_GCODE_BYTES = 10
         try:
             r = self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)]))
-            self.assertEqual(r.status_code, 413)
+            self.assertEqual(r.status_code, 400)
+            self.assertIn("слишком длинная", r.get_json()["error"])
         finally:
             web_app.MAX_GCODE_BYTES = old
 

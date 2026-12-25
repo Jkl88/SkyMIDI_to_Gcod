@@ -63,21 +63,35 @@ class _Busy(Exception):
         self.code = code
 
 
-@contextmanager
-def _work_slot(owner: str):
-    """Общий шлюз для разбора MIDI и конвертации: слот + один запрос на клиента."""
+def _acquire_work(owner: str) -> None:
+    """Занимает слот и отмечает клиента как занятого. Иначе _Busy."""
     with _INFLIGHT_LOCK:
         if owner in _INFLIGHT:
             raise _Busy("Предыдущая операция ещё идёт", 429)
         if not _CONVERT_SLOTS.acquire(blocking=False):
             raise _Busy("Сервер занят, попробуйте через минуту", 503)
         _INFLIGHT.add(owner)
+
+
+def _release_work(owner: str) -> None:
+    with _INFLIGHT_LOCK:
+        _INFLIGHT.discard(owner)
+    _CONVERT_SLOTS.release()
+
+
+@contextmanager
+def _work_slot(owner: str):
+    """Общий шлюз для разбора MIDI: слот + один запрос на клиента."""
+    _acquire_work(owner)
     try:
         yield
     finally:
-        with _INFLIGHT_LOCK:
-            _INFLIGHT.discard(owner)
-        _CONVERT_SLOTS.release()
+        _release_work(owner)
+
+
+# Фоновые задания конвертации: id -> состояние. Только в памяти, истекают по TTL.
+_JOBS: Dict[str, Dict[str, Any]] = {}
+_JOBS_LOCK = threading.Lock()
 # Секрет для хеширования владельцев: ID клиентов в хранилище не видны и не обратимы
 _OWNER_KEY = os.urandom(32)
 # В проде задаётся systemd (StateDirectory). Без переменной берём случайный
@@ -110,9 +124,12 @@ def _read_private(path: str) -> bytes:
 
 
 def cleanup_expired() -> int:
-    """Удаляет файлы старше FILE_TTL_S. Возвращает число удалённых."""
+    """Удаляет файлы старше FILE_TTL_S и старые задания. Возвращает число файлов."""
     _ensure_dir()
     now = time.time()
+    with _JOBS_LOCK:
+        for job_id in [j for j, v in _JOBS.items() if now - v["created"] > FILE_TTL_S]:
+            del _JOBS[job_id]
     removed = 0
     for name in os.listdir(DATA_DIR):
         path = os.path.join(DATA_DIR, name)
@@ -257,7 +274,11 @@ def config_from_form(raw: Optional[str]) -> Config:
         if name not in _FIELDS:
             raise ValueError(f"Неизвестный параметр: {name}")
         default = getattr(Config(), name)
-        if isinstance(default, bool):
+        if isinstance(default, str):
+            if not isinstance(value, str):
+                raise ValueError(f"Параметр {name} должен быть текстом")
+            values[name] = value
+        elif isinstance(default, bool):
             if not isinstance(value, bool):
                 raise ValueError(f"Параметр {name} должен быть true или false")
             values[name] = value
@@ -373,20 +394,16 @@ def _stats_dict(stats: Stats) -> Dict[str, Any]:
 
 @app.post("/api/convert")
 def convert():
+    """Запускает конвертацию в фоне и сразу отвечает job_id (202)."""
     owner = _client_key()
     # Квоту проверяем до тяжёлой работы: переполненный клиент не грузит конвертер
     quota = _quota_error(0, owner)
     if quota:
         return jsonify(error=quota[0]), quota[1]
     try:
-        with _work_slot(owner):
-            return _convert_request(owner)
+        _acquire_work(owner)
     except _Busy as busy:
         return jsonify(error=busy.msg), busy.code
-
-
-def _convert_request(owner: str):
-    """Тело конвертации; вызывается только внутри _work_slot."""
     try:
         cfg = config_from_form(request.form.get("config"))
         midi_id = request.form.get("midi_id")
@@ -395,28 +412,88 @@ def _convert_request(owner: str):
         else:
             upload = request.files.get("midi")
             if upload is None or not upload.filename:
+                _release_work(owner)
                 return jsonify(error="Выберите MIDI-файл"), 400
             data, midi_name = upload.read(), upload.filename
-        gcode, stats = convert_bytes(data, cfg)
-        # Кодирование и проверку размера делаем внутри слота: текст в памяти до записи
-        payload = gcode.encode("ascii")
-        if len(payload) > MAX_GCODE_BYTES:
-            return jsonify(error="Мелодия слишком длинная для конвертации"), 413
     except ValueError as exc:
+        _release_work(owner)
         return jsonify(error=str(exc)), 400
     except Exception:  # noqa: BLE001 - не отдаём клиенту внутренности
-        app.logger.exception("Ошибка конвертации")
+        _release_work(owner)
+        app.logger.exception("Ошибка подготовки конвертации")
         return jsonify(error="Не удалось конвертировать файл"), 500
 
-    quota = _quota_error(len(payload), owner)
-    if quota:
-        return jsonify(error=quota[0]), quota[1]
-    gid = uuid.uuid4().hex
-    out_name = _safe_name(midi_name) + ".gcode"
-    _write_private(os.path.join(DATA_DIR, gid + ".gcode"), payload)
-    _write_meta(gid, {"kind": "gcode", "name": out_name, "size": len(payload),
-                      "created": time.time(), "owner": owner})
-    return jsonify(id=gid, name=out_name, stats=_stats_dict(stats)), 201
+    job_id = uuid.uuid4().hex
+    with _JOBS_LOCK:
+        _JOBS[job_id] = {"owner": owner, "status": "running", "progress": 0.0,
+                         "created": time.time(), "result": None, "error": None}
+    worker = threading.Thread(target=_run_job, args=(job_id, owner, data, midi_name, cfg), daemon=True)
+    try:
+        worker.start()
+    except RuntimeError:
+        _release_work(owner)
+        with _JOBS_LOCK:
+            _JOBS.pop(job_id, None)
+        return jsonify(error="Не удалось запустить конвертацию"), 500
+    return jsonify(job_id=job_id), 202
+
+
+def _run_job(job_id: str, owner: str, data: bytes, midi_name: str, cfg: Config) -> None:
+    """Фоновая конвертация. Слот освобождается до того, как задание помечается готовым."""
+    outcome: Tuple[str, Any] = ("error", "Не удалось конвертировать файл")
+    try:
+        def progress(f: float) -> None:
+            with _JOBS_LOCK:
+                if job_id in _JOBS:
+                    _JOBS[job_id]["progress"] = round(f, 3)
+
+        gcode, stats = convert_bytes(data, cfg, progress)
+        payload = gcode.encode("ascii")
+        if len(payload) > MAX_GCODE_BYTES:
+            outcome = ("error", "Мелодия слишком длинная для конвертации")
+        else:
+            quota = _quota_error(len(payload), owner)
+            if quota:
+                outcome = ("error", quota[0])
+            else:
+                gid = uuid.uuid4().hex
+                out_name = _safe_name(midi_name) + ".gcode"
+                _write_private(os.path.join(DATA_DIR, gid + ".gcode"), payload)
+                _write_meta(gid, {"kind": "gcode", "name": out_name, "size": len(payload),
+                                  "created": time.time(), "owner": owner})
+                outcome = ("done", {"id": gid, "name": out_name, "stats": _stats_dict(stats)})
+    except ValueError as exc:
+        outcome = ("error", str(exc))
+    except Exception:  # noqa: BLE001 - внутренности в ответ не отдаём
+        app.logger.exception("Ошибка конвертации")
+    finally:
+        _release_work(owner)
+
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if job is not None:
+            if outcome[0] == "done":
+                job.update(status="done", progress=1.0, result=outcome[1])
+            else:
+                job.update(status="error", error=outcome[1])
+
+
+@app.get("/api/jobs/<job_id>")
+def job_status(job_id: str):
+    """Состояние задания. Видно только владельцу (тот же клиент)."""
+    if not _valid_id(job_id):
+        return jsonify(error="Задание не найдено"), 404
+    owner = _client_key()
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if job is None or job["owner"] != owner:
+            return jsonify(error="Задание не найдено или истекло"), 404
+        view = {"status": job["status"], "progress": job["progress"]}
+        if job["status"] == "done":
+            view.update(job["result"])
+        elif job["status"] == "error":
+            view["error"] = job["error"]
+    return jsonify(view)
 
 
 @app.get("/api/gcode/<item_id>")
