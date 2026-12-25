@@ -67,7 +67,8 @@ API:
 
 - `POST /api/midi` — загрузка MIDI (multipart `midi`), ответ `{id, name, size}`
 - `GET /api/midi/<id>` — метаданные, 404 если файл истёк
-- `POST /api/convert` — поля `midi_id` (или файл `midi`) и `config` (JSON с параметрами `Config`), ответ `{id, name, stats}`
+- `POST /api/convert` — поля `midi_id` (или файл `midi`) и `config` (JSON с параметрами `Config`, в том числе `start_gcode` и `end_gcode`), ответ `202 {job_id}`
+- `GET /api/jobs/<job_id>` — `{status: running|done|error, progress}`; при `done` добавляются `id`, `name`, `stats`; видно только тому клиенту, который запустил задание
 - `GET /api/gcode/<id>` — скачивание G-code, файл удаляется с сервера
 - `DELETE /api/midi/<id>`, `DELETE /api/gcode/<id>` — удаление вручную
 

@@ -1,41 +1,29 @@
 (() => {
   "use strict";
 
-  // ---------- Описание параметров ----------
-  // key: имя поля Config; label: подпись; help: пояснение (всплывает по «?»)
-  const GROUPS_LEFT = [
-    { title: "Стол", fields: [
-      { key: "x_min", label: "X min, мм", help: "Левая граница стола по оси X (мм). Нулевая точка — центр стола. Должна совпадать с position_min по X в printer.cfg." },
-      { key: "x_max", label: "X max, мм", help: "Правая граница стола по оси X (мм). Головка не выйдет за неё: на границе мотор разворачивается." },
-      { key: "y_min", label: "Y min, мм", help: "Нижняя граница стола по оси Y (мм). Должна совпадать с position_min по Y в printer.cfg." },
-      { key: "y_max", label: "Y max, мм", help: "Верхняя граница стола по оси Y (мм)." },
-      { key: "z_min", label: "Z min, мм", help: "Нижняя граница стола по Z (мм). Стол по Z двигается только для басовых нот, при трёх и более звучащих нотах." },
-      { key: "z_max", label: "Z max, мм", help: "Верхняя граница стола по Z (мм). Не выше max_z в printer.cfg." },
-    ]},
-    { title: "Центр (старт головы)", fields: [
-      { key: "center_x", label: "Центр X, мм", help: "Стартовая позиция головы по X (мм). Мелодия начинается отсюда." },
-      { key: "center_y", label: "Центр Y, мм", help: "Стартовая позиция головы по Y (мм)." },
-      { key: "center_z", label: "Центр Z, мм", help: "Стартовая высота стола по Z (мм)." },
-    ]},
+  // ---------- Описание параметров (порядок и подписи как в референсе) ----------
+  // key: имя поля Config; label: подпись; icon: иконка; help: пояснение по «?»
+  const LEFT = [
+    { key: "x_min", label: "Стол: X min, мм", icon: "i-arrow-r", help: "Левая граница стола по оси X (мм). Нулевая точка — центр стола. Должна совпадать с position_min по X в printer.cfg." },
+    { key: "x_max", label: "Стол: X max, мм", icon: "i-arrows-h", help: "Правая граница стола по оси X (мм). Головка не выйдет за неё: на границе мотор разворачивается." },
+    { key: "y_min", label: "Стол: Y min, мм", icon: "i-arrow-l", help: "Нижняя граница стола по оси Y (мм). Должна совпадать с position_min по Y в printer.cfg." },
+    { key: "y_max", label: "Стол: Y max, мм", icon: "i-arrows-v", help: "Верхняя граница стола по оси Y (мм)." },
+    { key: "z_min", label: "Стол: Z min, мм", icon: "i-z-low", help: "Нижняя граница стола по Z (мм). Стол по Z двигается только для басовых нот, при трёх и более звучащих нотах." },
+    { key: "z_max", label: "Стол: Z max, мм", icon: "i-z-high", help: "Верхняя граница стола по Z (мм). Не выше max_z в printer.cfg." },
+    { key: "center_x", label: "Центр X, мм", icon: "i-target", help: "Стартовая позиция головы по X (мм). Мелодия начинается отсюда." },
+    { key: "center_y", label: "Центр Y, мм", icon: "i-target", help: "Стартовая позиция головы по Y (мм)." },
+    { key: "center_z", label: "Центр Z, мм", icon: "i-target", help: "Стартовая высота стола по Z (мм)." },
   ];
 
-  const GROUPS_RIGHT = [
-    { title: "Скорость X/Y", fields: [
-      { key: "feed_min", label: "min, мм/мин", help: "Нижняя граница скорости X/Y (мм/мин). Ноты, которые выходят за окно, сдвигаются на октаву, интервалы внутри окна сохраняются." },
-      { key: "feed_max", label: "max, мм/мин", help: "Верхняя граница скорости X/Y (мм/мин). Должна укладываться в лимит мотора A/B: 15000 мм/мин = 250 мм/с." },
-    ]},
-    { title: "Лимиты моторов", fields: [
-      { key: "max_xy_speed", label: "Макс. A/B, мм/с", help: "Лимит скорости моторов A и B (мм/с). Должен быть не меньше max_velocity в printer.cfg; по умолчанию 250." },
-      { key: "max_z_speed", label: "Макс. Z, мм/с", help: "Лимит скорости стола по Z (мм/с). По умолчанию 20. Должен быть не меньше max_z_velocity в printer.cfg." },
-    ]},
-    { title: "Частота Z", fields: [
-      { key: "freq_min", label: "min, Гц", help: "Минимальная частота шагов для оси Z (Гц). Более низкие ноты сдвигаются вверх на октаву." },
-      { key: "freq_max", label: "max, Гц", help: "Максимальная частота шагов для оси Z (Гц). Более высокие ноты сдвигаются вниз на октаву." },
-    ]},
-    { title: "Шаги на мм", fields: [
-      { key: "steps_ab", label: "A/B", help: "Шагов на миллиметр для моторов A и B (CoreXY). По умолчанию 80 при микрошаге 16. Проверьте по своей конфигурации." },
-      { key: "steps_z", label: "Z", help: "Шагов на миллиметр для оси Z. По умолчанию 400 при микрошаге 16." },
-    ]},
+  const RIGHT = [
+    { key: "max_xy_speed", label: "Макс. скорость A/B, мм/с", icon: "i-gauge", help: "Лимит скорости моторов A и B (мм/с). Должен быть не меньше max_velocity в printer.cfg; по умолчанию 250." },
+    { key: "max_z_speed", label: "Макс. скорость Z, мм/с", icon: "i-gauge", help: "Лимит скорости стола по Z (мм/с). По умолчанию 20. Должен быть не меньше max_z_velocity в printer.cfg." },
+    { key: "feed_min", label: "Скорость X/Y min, мм/мин", icon: "i-gauge", help: "Нижняя граница скорости X/Y (мм/мин). Ноты, которые выходят за окно, сдвигаются на октаву, интервалы внутри окна сохраняются." },
+    { key: "feed_max", label: "Скорость X/Y max, мм/мин", icon: "i-gauge", help: "Верхняя граница скорости X/Y (мм/мин). Должна укладываться в лимит мотора A/B: 15000 мм/мин = 250 мм/с." },
+    { key: "freq_min", label: "Частота Z min, Гц", icon: "i-wave", help: "Минимальная частота шагов для оси Z (Гц). Более низкие ноты сдвигаются вверх на октаву." },
+    { key: "freq_max", label: "Частота Z max, Гц", icon: "i-wave", help: "Максимальная частота шагов для оси Z (Гц). Более высокие ноты сдвигаются вниз на октаву." },
+    { key: "steps_ab", label: "Шагов/мм A/B", icon: "i-steps", help: "Шагов на миллиметр для моторов A и B (CoreXY). По умолчанию 80 при микрошаге 16. Проверьте по своей конфигурации." },
+    { key: "steps_z", label: "Шагов/мм Z", icon: "i-steps", help: "Шагов на миллиметр для оси Z. По умолчанию 400 при микрошаге 16." },
   ];
 
   const OPTIONS = [
@@ -47,11 +35,13 @@
       help: "Пропускает канал 10 (ударные). У ударных нет определённой высоты тона, поэтому они обычно только мешают." },
   ];
 
-  const ALL_NUMERIC = [...GROUPS_LEFT, ...GROUPS_RIGHT].flatMap((g) => g.fields.map((f) => f.key));
-  const ALL_BOOL = OPTIONS.map((o) => o.key);
+  const NUMERIC = [...LEFT, ...RIGHT].map((f) => f.key);
+  const BOOL = OPTIONS.map((o) => o.key);
   const MAX_UPLOAD = 256 * 1024;
   const LIST_KEY = "skymidi.midis";
   const LIST_LIMIT = 20;
+  const POLL_MS = 300;
+  const SVG_NS = "http://www.w3.org/2000/svg";
 
   const $ = (sel) => document.querySelector(sel);
   const el = (tag, props = {}, children = []) => {
@@ -60,13 +50,27 @@
     for (const c of children) node.append(c);
     return node;
   };
+  // Иконки — ссылки на константные <symbol> из index.html, пользовательского ввода здесь нет
+  const icon = (id, cls = "") => {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    if (cls) svg.setAttribute("class", cls);
+    svg.setAttribute("aria-hidden", "true");
+    const use = document.createElementNS(SVG_NS, "use");
+    use.setAttribute("href", "#" + id);
+    svg.append(use);
+    return svg;
+  };
+  const setIcon = (svg, id) => svg.querySelector("use").setAttribute("href", "#" + id);
 
   // ---------- Состояние ----------
   const state = {
     defaults: {},
-    midi: null,          // { id, name, size } — выбранный MIDI
-    gcode: null,         // { id, name } — готовый G-code на сервере
-    busy: false,
+    midi: null,     // { id, name, size } — выбранный файл
+    gcode: null,    // { id, name } — готовый файл на сервере
+    busy: false,    // идёт конвертация или скачивание
+    job: null,      // { id, cfgKey } — текущее фоновое задание
+    kind: "",       // последний тип сообщения: "", "ok", "error"
   };
 
   // ---------- Вкладки ----------
@@ -78,6 +82,10 @@
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.id === "tab-" + name));
     closeTip();
   }
+  $("#gearBtn").addEventListener("click", () => {
+    showTab("converter");
+    document.querySelector(".params-card").scrollIntoView({ behavior: "smooth", block: "start" });
+  });
 
   // ---------- Сообщения и статус ----------
   function message(text, kind = "") {
@@ -85,21 +93,17 @@
     box.textContent = text;
     box.className = "message " + kind;
     box.hidden = !text;
-    state.lastKind = kind;
-    setPill(kind);
+    state.kind = kind;
+    setPill();
   }
-  function setPill(kind) {
+  function setPill() {
     const pill = $("#topStatus");
-    pill.className = "status-pill " + (kind === "error" ? "error" : state.busy ? "busy" : "");
-    pill.lastElementChild.textContent = kind === "error" ? "Ошибка" : state.busy ? "Конвертация…" : "Готов к работе";
-  }
-  function endBusy() {
-    state.busy = false;
-    setPill(state.lastKind || "");
-    renderConverter();
+    const error = state.kind === "error";
+    pill.className = "status-pill " + (error ? "error" : state.busy ? "busy" : "");
+    pill.lastElementChild.textContent = error ? "Ошибка" : state.busy ? "Конвертация…" : "Готов к работе";
   }
 
-  // ---------- Список MIDI (локально в браузере) ----------
+  // ---------- Список MIDI (хранится в браузере, сами файлы — на сервере) ----------
   function loadList() {
     try { return JSON.parse(localStorage.getItem(LIST_KEY) || "[]"); } catch (_) { return []; }
   }
@@ -115,20 +119,20 @@
     saveList(loadList().filter((x) => x.id !== id));
   }
 
-  // Проверяем, что файлы из списка ещё живы на сервере (старше 30 мин — удалены)
+  // Файлы старше 30 мин удаляются на сервере: убираем их и из списка
   async function pruneList() {
     const list = loadList();
     const alive = [];
     for (const item of list) {
       try {
         const r = await fetch(`/api/midi/${item.id}`);
-        if (r.ok) alive.push(item);
-      } catch (_) { alive.push(item); } // сеть недоступна: не трогаем список
+        if (r.status !== 404) alive.push(item);
+      } catch (_) {
+        alive.push(item);
+      }
     }
     if (alive.length !== list.length) saveList(alive);
-    if (state.midi && !alive.some((x) => x.id === state.midi.id)) {
-      state.midi = null;
-    }
+    if (state.midi && !alive.some((x) => x.id === state.midi.id)) state.midi = null;
     renderList();
     renderConverter();
   }
@@ -158,14 +162,17 @@
   }
 
   async function selectMidi(item) {
+    if (state.busy) {
+      message("Дождитесь окончания конвертации", "error");
+      return;
+    }
     await dropGcode();
     state.midi = item;
+    message("");
     renderConverter();
     renderList();
-    message("");
   }
 
-  // ---------- G-code: состояние «готов к скачиванию» ----------
   async function dropGcode() {
     if (!state.gcode) return;
     const id = state.gcode.id;
@@ -173,9 +180,12 @@
     try { await fetch(`/api/gcode/${id}`, { method: "DELETE" }); } catch (_) { /* истечёт сам */ }
   }
 
+  // Параметры или файл изменились: готовый G-code больше не актуален
   function resetConversion() {
-    // Параметры или файл изменились — готовый G-code больше не актуален
-    if (state.gcode) { dropGcode(); renderConverter(); message(""); }
+    if (state.busy || !state.gcode) return;
+    dropGcode();
+    message("");
+    renderConverter();
   }
 
   // ---------- Рендер конвертера ----------
@@ -183,32 +193,39 @@
     const field = $("#midiField");
     field.textContent = "";
     if (state.midi) {
-      field.append(el("span", { textContent: state.midi.name }));
+      field.append(el("span", { textContent: state.midi.name, title: state.midi.name }));
     } else {
-      field.append(el("span", { className: "placeholder", textContent: "Выберите MIDI файл…" }));
+      field.append(el("span", { className: "placeholder", textContent: "Выберите MIDI файл..." }));
     }
-
-    const gRow = $("#gcodeRow");
-    gRow.hidden = !!state.gcode;
-    const gField = $("#gcodeField");
-    gField.textContent = "";
-    gField.append(el("span", {
-      className: state.midi ? "" : "placeholder",
-      textContent: state.midi ? state.midi.name.replace(/\.[^.]+$/, "") + ".gcode" : "—",
-    }));
+    $("#pickBtn").disabled = state.busy;
 
     const btn = $("#actionBtn");
-    if (state.gcode) {
-      btn.textContent = "Скачать G-code";
-      btn.classList.add("download");
-    } else {
-      btn.textContent = "Конвертировать";
-      btn.classList.remove("download");
-    }
+    const label = $("#actionLabel");
+    const ico = $("#actionIcon");
+    btn.classList.toggle("progress", state.busy);
+    btn.classList.toggle("download", !state.busy && !!state.gcode);
     btn.disabled = state.busy;
+    if (state.busy && state.job) {
+      label.textContent = `Конвертация… ${Math.round(Number(btn.dataset.pct || 0))}%`;
+      setIcon(ico, "i-refresh");
+    } else if (state.gcode) {
+      label.textContent = "Скачать G-code";
+      setIcon(ico, "i-download");
+    } else {
+      label.textContent = "Конвертировать";
+      setIcon(ico, "i-refresh");
+    }
+    if (!state.busy) setProgress(0);
   }
 
-  // ---------- Рендер списка MIDI ----------
+  function setProgress(pct) {
+    const btn = $("#actionBtn");
+    const v = Math.max(0, Math.min(100, Math.round(pct)));
+    btn.dataset.pct = String(v);
+    btn.style.setProperty("--p", String(v));
+  }
+
+  // ---------- Список MIDI-файлов ----------
   function renderList() {
     const ul = $("#midiList");
     ul.textContent = "";
@@ -216,16 +233,19 @@
     $("#midiEmpty").hidden = list.length > 0;
     for (const item of list) {
       const when = new Date(item.added).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
-      const convert = el("button", { type: "button", className: "btn btn-primary btn-small", textContent: "Конвертировать" });
+      const convert = el("button", { type: "button", className: "btn btn-blue btn-small", textContent: "Конвертировать", disabled: state.busy });
       convert.addEventListener("click", async () => {
         await selectMidi(item);
-        showTab("converter");
+        if (state.midi && state.midi.id === item.id) showTab("converter");
       });
-      const del = el("button", { type: "button", className: "btn btn-danger", textContent: "×", title: "Удалить с сервера" });
+      const del = el("button", { type: "button", className: "btn-danger", textContent: "×", title: "Удалить с сервера", "aria-label": "Удалить " + item.name });
       del.addEventListener("click", async () => {
         try { await fetch(`/api/midi/${item.id}`, { method: "DELETE" }); } catch (_) { /* не критично */ }
         removeFromList(item.id);
-        if (state.midi && state.midi.id === item.id) { state.midi = null; await dropGcode(); }
+        if (state.midi && state.midi.id === item.id) {
+          state.midi = null;
+          await dropGcode();
+        }
         renderList();
         renderConverter();
       });
@@ -239,68 +259,92 @@
   }
 
   // ---------- Параметры ----------
-  function fieldRow(f) {
+  function paramRow(f) {
     const input = el("input", { type: "number", step: "any", id: "p-" + f.key, name: f.key });
-    const info = el("button", { type: "button", className: "info", textContent: "?", "aria-label": "Пояснение: " + f.label, "aria-expanded": "false" });
-    info.addEventListener("click", (e) => { e.stopPropagation(); toggleTip(info, f.help); });
     input.addEventListener("input", () => { input.classList.remove("invalid"); resetConversion(); });
-    return el("div", { className: "param" }, [
-      el("label", { htmlFor: input.id, textContent: f.label }),
+    const info = helpButton(f.label, f.help);
+    return el("div", { className: "prow" }, [
+      icon(f.icon, "pico"),
+      el("label", { htmlFor: input.id, textContent: f.label, title: f.label }),
       input,
       info,
     ]);
   }
 
-  function groupBox(g) {
-    return el("div", { className: "group" }, [
-      el("h3", { className: "group-title", textContent: g.title }),
-      ...g.fields.map(fieldRow),
-    ]);
+  function optionRow(o) {
+    const cb = el("input", { type: "checkbox", id: "o-" + o.key, name: o.key });
+    cb.addEventListener("change", resetConversion);
+    return el("label", { className: "option" }, [cb, el("span", { textContent: o.label }), helpButton(o.label, o.help)]);
   }
 
-  function buildParams() {
-    const left = el("div", { className: "group-col" }, GROUPS_LEFT.map(groupBox));
-    const right = el("div", { className: "group-col" }, GROUPS_RIGHT.map(groupBox));
-    $("#params").replaceChildren(left, right);
-    $("#options").replaceChildren(...OPTIONS.map((o) => {
-      const cb = el("input", { type: "checkbox", id: "o-" + o.key, name: o.key });
-      cb.addEventListener("change", resetConversion);
-      const info = el("button", { type: "button", className: "info", textContent: "?", "aria-label": "Пояснение: " + o.label, "aria-expanded": "false" });
-      info.addEventListener("click", (e) => { e.stopPropagation(); toggleTip(info, o.help); });
-      return el("label", { className: "option" }, [cb, el("span", { textContent: o.label }), info]);
+  function helpButton(label, text) {
+    const info = el("button", { type: "button", className: "info", "aria-label": "Пояснение: " + label, "aria-expanded": "false" },
+      [icon("i-info")]);
+    info.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); toggleTip(info, text); });
+    return info;
+  }
+
+  // Цвета эквалайзера: от голубого к фиолетовому
+  function mix(a, b, t) {
+    const pa = [1, 3, 5].map((i) => parseInt(a.slice(i, i + 2), 16));
+    const pb = [1, 3, 5].map((i) => parseInt(b.slice(i, i + 2), 16));
+    return "#" + pa.map((v, i) => Math.round(v + (pb[i] - v) * t).toString(16).padStart(2, "0")).join("");
+  }
+
+  function buildEqualizer(target, heights) {
+    const n = heights.length;
+    target.replaceChildren(...heights.map((h, i) => {
+      const t = n > 1 ? i / (n - 1) : 0;
+      const top = mix("#7fb8ff", "#b58cff", t);
+      const bottom = mix("#2a5fe0", "#6d3fe0", t);
+      return el("span", { style: `height:${h}%; background: linear-gradient(180deg, ${top}, ${bottom});` });
     }));
-    // Эквалайзер — статичный, как в макете
-    const heights = [22, 38, 30, 56, 44, 70, 52, 88, 64, 40, 78, 96, 58, 36, 62, 84, 50, 30, 44, 72, 90, 60, 34, 52, 80, 46, 28, 66, 42, 24];
-    $("#eq").replaceChildren(...heights.map((h, i) => el("span", { className: i % 3 === 2 ? "v" : "", style: `height:${h}%` })));
+  }
+
+  function buildForm() {
+    $("#paramsLeft").replaceChildren(...LEFT.map(paramRow));
+    $("#paramsRight").replaceChildren(...RIGHT.map(paramRow));
+    $("#options").replaceChildren(...OPTIONS.map(optionRow));
+    buildEqualizer($("#eq"), [22, 38, 30, 56, 44, 70, 52, 88, 64, 40, 78, 96, 58, 36, 62, 84, 50, 30, 44, 72, 90, 60, 34, 52, 80, 46, 28, 66, 42, 24, 58, 74]);
+    buildEqualizer($("#sidebarEq"), [40, 62, 34, 78, 52, 96, 60, 44, 84, 30, 70, 50, 90, 38]);
     fillForm(state.defaults);
   }
 
+  // Значения показываем с одним знаком после запятой: -80.0, 250.0
+  function formatNum(v) {
+    return Number.isInteger(v) ? v.toFixed(1) : String(v);
+  }
+
   function fillForm(values) {
-    for (const key of ALL_NUMERIC) {
+    for (const key of NUMERIC) {
       const input = $("#p-" + key);
       if (input && values[key] !== undefined) {
-        input.value = values[key];
+        input.value = formatNum(values[key]);
         input.classList.remove("invalid");
       }
     }
-    for (const key of ALL_BOOL) {
+    for (const key of BOOL) {
       const cb = $("#o-" + key);
       if (cb && values[key] !== undefined) cb.checked = !!values[key];
     }
+    if (values.start_gcode !== undefined) $("#startGcode").value = values.start_gcode;
+    if (values.end_gcode !== undefined) $("#endGcode").value = values.end_gcode;
   }
 
   function collectConfig() {
     const cfg = {};
-    for (const key of ALL_NUMERIC) {
+    for (const key of NUMERIC) {
       const input = $("#p-" + key);
       const raw = input.value.trim().replace(",", ".");
       const num = Number(raw);
       const bad = raw === "" || !Number.isFinite(num);
       input.classList.toggle("invalid", bad);
-      if (bad) throw new Error(`Проверьте поле: ${key}`);
+      if (bad) throw new Error(`Проверьте поле: ${input.closest(".prow").querySelector("label").textContent}`);
       cfg[key] = num;
     }
-    for (const key of ALL_BOOL) cfg[key] = $("#o-" + key).checked;
+    for (const key of BOOL) cfg[key] = $("#o-" + key).checked;
+    cfg.start_gcode = $("#startGcode").value;
+    cfg.end_gcode = $("#endGcode").value;
     return cfg;
   }
 
@@ -309,8 +353,10 @@
     resetConversion();
     message("Значения сброшены к умолчаниям");
   });
+  $("#startGcode").addEventListener("input", resetConversion);
+  $("#endGcode").addEventListener("input", resetConversion);
 
-  // ---------- Подсказки «?» ----------
+  // ---------- Пояснения по «?» (одна плашка на страницу) ----------
   const tip = $("#tip");
   let tipOwner = null;
   function toggleTip(owner, text) {
@@ -323,8 +369,7 @@
     const r = owner.getBoundingClientRect();
     const width = Math.min(320, window.innerWidth - 24);
     tip.style.width = width + "px";
-    let left = r.left + r.width / 2 - width / 2;
-    left = Math.max(12, Math.min(left, window.innerWidth - width - 12));
+    const left = Math.max(12, Math.min(r.left + r.width / 2 - width / 2, window.innerWidth - width - 12));
     let top = r.bottom + 8;
     if (top + tip.offsetHeight > window.innerHeight - 12) top = r.top - tip.offsetHeight - 8;
     tip.style.left = left + "px";
@@ -339,15 +384,18 @@
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeTip(); });
   window.addEventListener("resize", closeTip);
 
-  // ---------- Выбор файла на конвертере ----------
+  // ---------- Выбор файла на вкладке «Конвертер» ----------
   $("#pickBtn").addEventListener("click", () => $("#midiInput").click());
   $("#midiInput").addEventListener("change", async (e) => {
     const item = await uploadMidi(e.target.files[0]);
     e.target.value = "";
-    if (item) await selectMidi(item);
+    if (item) {
+      renderList();
+      await selectMidi(item);
+    }
   });
 
-  // ---------- Загрузка во вкладке MIDI ----------
+  // ---------- Загрузка на вкладке «MIDI-файлы» ----------
   $("#uploadBtn").addEventListener("click", () => $("#uploadInput").click());
   $("#uploadInput").addEventListener("change", async (e) => {
     await uploadMidi(e.target.files[0]);
@@ -362,8 +410,9 @@
     renderList();
   });
 
-  // ---------- Конвертация и скачивание ----------
-  $("#actionBtn").addEventListener("click", async () => {
+  // ---------- Конвертация: кнопка-прогресс → «Скачать G-code» ----------
+  $("#actionBtn").addEventListener("click", () => {
+    if (state.busy) return;
     if (state.gcode) return download();
     return convert();
   });
@@ -382,28 +431,73 @@
     body.append("config", JSON.stringify(config));
 
     state.busy = true;
+    setProgress(0);
+    message("Конвертация запущена");
     renderConverter();
-    message("Конвертация… это занимает несколько секунд");
     try {
       const resp = await fetch("/api/convert", { method: "POST", body });
       const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        if (resp.status === 400 && /истёк/.test(data.error || "")) {
+      if (resp.status !== 202) {
+        if (resp.status === 404 || /истёк/.test(data.error || "")) {
+          // Файл уже удалён сервером: убираем его из списка
           removeFromList(state.midi.id);
           state.midi = null;
           renderList();
         }
         throw new Error(data.error || `Ошибка сервера (${resp.status})`);
       }
-      state.gcode = { id: data.id, name: data.name };
-      const s = data.stats;
-      message(`Готово: нот ${s.notes}, строк ${s.lines}, движений ${s.moves}, ` +
-              `длительность ${s.duration} с. Нажмите «Скачать G-code».`, "ok");
+      state.job = { id: data.job_id, cfgKey: JSON.stringify(config) };
+      poll();
     } catch (err) {
+      finishBusy();
       message(err.message, "error");
-    } finally {
-      endBusy();
     }
+  }
+
+  async function poll() {
+    const job = state.job;
+    if (!job) return;
+    let view;
+    try {
+      const resp = await fetch(`/api/jobs/${job.id}`);
+      view = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(view.error || `Ошибка сервера (${resp.status})`);
+    } catch (err) {
+      state.job = null;
+      finishBusy();
+      message(err.message, "error");
+      return;
+    }
+    if (view.status === "running") {
+      setProgress((view.progress || 0) * 100);
+      renderConverter();
+      setTimeout(poll, POLL_MS);
+      return;
+    }
+    state.job = null;
+    finishBusy();
+    if (view.status === "error") {
+      message(view.error || "Не удалось конвертировать файл", "error");
+      return;
+    }
+    // Параметры могли измениться, пока шла конвертация: такой результат не отдаём
+    let current = null;
+    try { current = JSON.stringify(collectConfig()); } catch (_) { current = null; }
+    if (current !== job.cfgKey) {
+      message("Параметры изменились во время конвертации. Нажмите «Конвертировать» ещё раз.", "error");
+      return;
+    }
+    state.gcode = { id: view.id, name: view.name };
+    const s = view.stats;
+    message(`Готово: нот ${s.notes}, строк ${s.lines}, движений ${s.moves}, длительность ${s.duration} с. ` +
+            "Нажмите «Скачать G-code».", "ok");
+    renderConverter();
+  }
+
+  function finishBusy() {
+    state.busy = false;
+    renderConverter();
+    setPill();
   }
 
   async function download() {
@@ -423,7 +517,7 @@
     } catch (err) {
       message(err.message, "error");
     } finally {
-      endBusy();
+      finishBusy();
     }
   }
 
@@ -443,7 +537,7 @@
     } catch (_) {
       message("Нет связи с сервером", "error");
     }
-    buildParams();
+    buildForm();
     renderConverter();
     renderList();
     pruneList();
