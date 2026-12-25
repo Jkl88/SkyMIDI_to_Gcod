@@ -12,9 +12,11 @@ WorkingDirectory=/mnt/home/SkyMIDI_to_Gcode
 Environment=PYTHONUNBUFFERED=1
 Environment=MAX_UPLOAD_BYTES=262144
 Environment=SKYMIDI_LIBRARY_DIR=/var/lib/skymidi/library
+# Секреты (база, OAuthSky): файл 0600 вне репозитория, см. README
+EnvironmentFile=/etc/skymidi/skymidi.env
 Environment=SKYMIDI_TTL_S=1800
 ExecStart=/usr/bin/python3 -m waitress --listen=127.0.0.1:8101 --threads=4 web_app:app
-# /var/lib/skymidi/library: библиотека MIDI (файлы не удаляются автоматически)
+# /var/lib/skymidi/library: библиотека MIDI (общие файлы и папки пользователей, без автоудаления)
 StateDirectory=skymidi
 StateDirectoryMode=0700
 Restart=on-failure

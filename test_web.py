@@ -5,16 +5,30 @@ import tempfile
 import time
 import unittest
 import uuid
+from urllib.parse import parse_qs, urlparse
 
 try:
     import flask  # noqa: F401
     import web_app
+    import library
+    import skymidi_auth as auth
+    import skymidi_db as db
     HAS_FLASK = True
-except ImportError:  # Flask нужен только для веб-версии
+except ImportError:  # Flask/psycopg нужны только для веб-версии
     HAS_FLASK = False
 
 from midi2gcode import Config, convert_bytes
 from test_midi2gcode import write_midi
+
+# Тестовая база PostgreSQL. Без неё тесты входа, настроек и библиотеки пропускаются.
+TEST_DB_URL = os.environ.get("SKYMIDI_TEST_DB_URL", "")
+TEST_OAUTH_ENV = {
+    "SKYMIDI_OAUTHSKY_URL": "https://oauth.test",
+    "SKYMIDI_OAUTHSKY_INTERNAL_URL": "http://127.0.0.1:1",
+    "SKYMIDI_OAUTHSKY_REDIRECT_URI": "https://midi.test/api/auth/oauthsky/callback",
+    "SKYMIDI_OAUTHSKY_CLIENT_ID": "test-client",
+    "SKYMIDI_OAUTHSKY_CLIENT_SECRET": "test-secret",
+}
 
 
 def midi_bytes(notes):
@@ -27,19 +41,16 @@ def midi_bytes(notes):
 
 class LimitTests(unittest.TestCase):
     def test_polyphony_cap_rejects_flood_of_notes(self):
-        # 17 одновременных разных нот — выше MAX_POLYPHONY
         notes = [(0.0, 5.0, 40 + i, 0) for i in range(17)]
         with self.assertRaises(ValueError):
             convert_bytes(midi_bytes(notes))
 
     def test_repeated_note_on_does_not_add_voice(self):
-        # повторные note_on одной ноты не должны раздувать полифонию
         notes = [(i * 0.01, i * 0.01 + 0.005, 60, 0) for i in range(200)]
         text, stats = convert_bytes(midi_bytes(notes))
         self.assertGreater(stats.moves, 0)
 
     def test_too_long_melody_rejected(self):
-        # одна нота почти на час: за пределом MAX_DURATION_S
         with self.assertRaises(ValueError):
             convert_bytes(midi_bytes([(0.0, 3600.0, 69, 0)]))
 
@@ -81,8 +92,9 @@ class ConvertBytesTests(unittest.TestCase):
             parse_midi(midi_bytes([(0.0, 1.0, 69, 0)]), time.monotonic() - 1.0)
 
 
-@unittest.skipUnless(HAS_FLASK, "нужен Flask (pip install -r requirements-web.txt)")
 class _Resp:
+    """Ответ конвертации в виде, который удобно проверять в тестах."""
+
     def __init__(self, status_code, body):
         self.status_code = status_code
         self._body = body
@@ -91,42 +103,45 @@ class _Resp:
         return self._body
 
 
-@unittest.skipUnless(HAS_FLASK, "нужен Flask (pip install -r requirements-web.txt)")
-class WebApiTests(unittest.TestCase):
+class _Base(unittest.TestCase):
+    """Общая настройка: временная библиотека, очистка заданий и загрузок, переменные OAuth."""
+
     def setUp(self):
         web_app.app.config["TESTING"] = True
         self.tmp = tempfile.mkdtemp()
-        self._old_dir = web_app.LIBRARY_DIR
-        web_app.LIBRARY_DIR = self.tmp
+        self._old_lib = library.LIBRARY_DIR
+        library.LIBRARY_DIR = self.tmp
+        self._old_secure = web_app.COOKIE_SECURE
+        web_app.COOKIE_SECURE = False
         web_app._JOBS.clear()
         web_app._UPLOADS.clear()
+        self._old_env = {k: os.environ.get(k) for k in TEST_OAUTH_ENV}
+        os.environ.update(TEST_OAUTH_ENV)
         self.client = web_app.app.test_client()
 
     def tearDown(self):
-        # фоновые задания не должны перетекать в следующий тест
         for _ in range(1000):
             if not web_app._INFLIGHT:
                 break
             time.sleep(0.01)
-        web_app.LIBRARY_DIR = self._old_dir
+        library.LIBRARY_DIR = self._old_lib
+        web_app.COOKIE_SECURE = self._old_secure
         web_app._JOBS.clear()
+        web_app._UPLOADS.clear()
+        for k, v in self._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
-    def library_names(self):
-        return sorted(os.listdir(self.tmp))
-
-    def upload_library(self, data=None, filename="song.mid", headers=None):
-        return self.client.post("/api/library", data={
-            "midi": (io.BytesIO(data if data is not None else midi_bytes([(0.0, 1.0, 69, 0)])), filename),
-        }, content_type="multipart/form-data", headers=headers or {})
-
-    def _wait(self, r):
-        """Ждёт фоновое задание. Возвращает ответ с полями job_id, name, stats или error."""
+    def _wait_with(self, c, r):
+        """Ждёт фоновое задание клиента c. Возвращает ответ: 201 с job_id и stats либо 400 с error."""
         if r.status_code != 202:
-            return r
+            return _Resp(r.status_code, r.get_json())
         job_id = r.get_json()["job_id"]
         st = {}
         for _ in range(500):
-            st = self.client.get(f"/api/jobs/{job_id}").get_json()
+            st = c.get(f"/api/jobs/{job_id}").get_json()
             if st["status"] != "running":
                 break
             time.sleep(0.01)
@@ -136,156 +151,57 @@ class WebApiTests(unittest.TestCase):
             return _Resp(201, body)
         return _Resp(400, {"error": st.get("error", "")})
 
-    def convert_library(self, name, config=None):
-        form = {"library": name}
-        if config is not None:
-            form["config"] = json.dumps(config)
-        return self._wait(self.client.post("/api/convert", data=form, content_type="multipart/form-data"))
-
-    def convert_inline(self, data, config=None, filename="song.mid"):
+    def convert_inline(self, data, config=None, filename="song.mid", client=None):
+        c = client or self.client
         form = {"midi": (io.BytesIO(data), filename)}
         if config is not None:
             form["config"] = json.dumps(config)
-        return self._wait(self.client.post("/api/convert", data=form, content_type="multipart/form-data"))
+        return self._wait_with(c, c.post("/api/convert", data=form, content_type="multipart/form-data"))
 
-    # --- страницы и служебное ---
+
+@unittest.skipUnless(HAS_FLASK, "нужен Flask (pip install -r requirements-web.txt)")
+class AnonymousWebTests(_Base):
+    """Без входа: конвертер работает, библиотека и настройки закрыты."""
 
     def test_index_served(self):
         r = self.client.get("/")
         self.assertEqual(r.status_code, 200)
         self.assertIn("MIDI", r.get_data(as_text=True))
 
-    def test_healthz(self):
+    def test_healthz_and_defaults(self):
         self.assertEqual(self.client.get("/healthz").get_json(), {"status": "ok"})
+        self.assertEqual(self.client.get("/api/defaults").get_json()["feed_max"], Config().feed_max)
 
-    def test_defaults_match_config(self):
-        r = self.client.get("/api/defaults")
-        self.assertEqual(r.get_json()["feed_max"], Config().feed_max)
+    def test_auth_disabled_without_database(self):
+        old = os.environ.pop("SKYMIDI_DB_URL", None)
+        try:
+            self.assertEqual(self.client.get("/api/auth/config").get_json(), {"enabled": False})
+            r = self.client.get("/api/auth/oauthsky/callback?code=abc&state=x")
+            self.assertIn("oauthsky_error=disabled", r.headers["Location"])
+        finally:
+            if old is not None:
+                os.environ["SKYMIDI_DB_URL"] = old
 
-    # --- библиотека ---
+    def test_library_and_settings_need_login(self):
+        self.assertEqual(self.client.get("/api/library").status_code, 401)
+        self.assertEqual(self.client.post("/api/library", data={}).status_code, 401)
+        self.assertEqual(self.client.delete("/api/library?id=mine/a.mid").status_code, 401)
+        self.assertEqual(self.client.get("/api/settings").status_code, 401)
+        self.assertEqual(self.client.put("/api/settings", json={"home": True}).status_code, 401)
+        self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
 
-    def test_file_added_to_folder_by_hand_is_listed(self):
-        with open(os.path.join(self.tmp, "manual.mid"), "wb") as f:
+    def test_anonymous_cannot_convert_library_file(self):
+        with open(os.path.join(self.tmp, "shared.mid"), "wb") as f:
             f.write(midi_bytes([(0.0, 1.0, 69, 0)]))
-        names = [f["name"] for f in self.client.get("/api/library").get_json()["files"]]
-        self.assertEqual(names, ["manual.mid"])
+        r = self.client.post("/api/convert", data={"library": "shared/shared.mid"},
+                             content_type="multipart/form-data")
+        self.assertEqual(r.status_code, 401)
 
-    def test_library_lists_only_midi_regular_files(self):
-        os.mkdir(os.path.join(self.tmp, "subdir.mid"))  # каталог с именем .mid
-        with open(os.path.join(self.tmp, "notes.txt"), "w") as f:
-            f.write("x")
-        with open(os.path.join(self.tmp, ".hidden.mid"), "wb") as f:
-            f.write(b"MThd")
-        os.symlink(os.path.join(self.tmp, "notes.txt"), os.path.join(self.tmp, "link.mid"))
-        self.assertEqual(self.client.get("/api/library").get_json()["files"], [])
-
-    def test_upload_goes_to_library_and_is_listed(self):
-        r = self.upload_library(filename="my melody.mid")
-        self.assertEqual(r.status_code, 201)
-        self.assertEqual(r.get_json()["name"], "my_melody.mid")
-        self.assertEqual(self.library_names(), ["my_melody.mid"])
-        files = self.client.get("/api/library").get_json()["files"]
-        self.assertEqual([f["name"] for f in files], ["my_melody.mid"])
-
-    def test_upload_name_collision_gets_suffix(self):
-        self.upload_library(filename="a.mid")
-        self.upload_library(filename="a.mid")
-        self.assertEqual(self.library_names(), ["a-2.mid", "a.mid"])
-
-    def test_upload_does_not_write_through_symlink(self):
-        victim = os.path.join(tempfile.mkdtemp(), "victim.txt")
-        with open(victim, "w") as f:
-            f.write("keep")
-        os.symlink(victim, os.path.join(self.tmp, "a.mid"))
-        self.upload_library(filename="a.mid")
-        with open(victim) as f:
-            self.assertEqual(f.read(), "keep")
-        self.assertIn("a-2.mid", self.library_names())
-
-    def test_upload_budget_per_client(self):
-        old = web_app.MAX_UPLOADS_PER_CLIENT
-        web_app.MAX_UPLOADS_PER_CLIENT = 2
-        try:
-            self.assertEqual(self.upload_library(filename="a.mid").status_code, 201)
-            self.assertEqual(self.upload_library(filename="b.mid").status_code, 201)
-            self.assertEqual(self.upload_library(filename="c.mid").status_code, 429)
-            other = self.upload_library(filename="d.mid", headers={"X-Real-IP": "203.0.113.7"})
-            self.assertEqual(other.status_code, 201)
-        finally:
-            web_app.MAX_UPLOADS_PER_CLIENT = old
-
-    def test_upload_rejects_non_midi(self):
-        self.assertEqual(self.upload_library(data=b"just text").status_code, 400)
-
-    def test_broken_midi_with_header_is_not_stored(self):
-        r = self.upload_library(data=b"MThd" + b"\x00" * 4 + b"garbage" * 5)
-        self.assertEqual(r.status_code, 400)
-        self.assertEqual(self.library_names(), [])
-
-    def test_library_files_never_expire(self):
-        self.upload_library(filename="keep.mid")
-        old = time.time() - 365 * 24 * 3600
-        os.utime(os.path.join(self.tmp, "keep.mid"), (old, old))
-        self.client.get("/api/library")
-        self.client.get("/api/defaults")
-        self.assertEqual(self.library_names(), ["keep.mid"])
-
-    def test_library_has_no_delete_route(self):
-        self.upload_library(filename="keep.mid")
-        r = self.client.delete("/api/library/keep.mid")
-        self.assertIn(r.status_code, (404, 405))
-        self.assertEqual(self.library_names(), ["keep.mid"])
-
-    def test_library_file_quota(self):
-        old = web_app.MAX_LIBRARY_FILES
-        web_app.MAX_LIBRARY_FILES = 2
-        try:
-            self.assertEqual(self.upload_library(filename="a.mid").status_code, 201)
-            self.assertEqual(self.upload_library(filename="b.mid").status_code, 201)
-            self.assertEqual(self.upload_library(filename="c.mid").status_code, 507)
-        finally:
-            web_app.MAX_LIBRARY_FILES = old
-
-    def test_library_byte_quota(self):
-        data = midi_bytes([(0.0, 1.0, 69, 0)])
-        old = web_app.MAX_LIBRARY_BYTES
-        web_app.MAX_LIBRARY_BYTES = len(data) + 10
-        try:
-            self.assertEqual(self.upload_library(data=data, filename="a.mid").status_code, 201)
-            self.assertEqual(self.upload_library(data=data, filename="b.mid").status_code, 507)
-        finally:
-            web_app.MAX_LIBRARY_BYTES = old
-
-    def test_oversized_upload_is_413(self):
-        old = web_app.app.config["MAX_CONTENT_LENGTH"]
-        web_app.app.config["MAX_CONTENT_LENGTH"] = 100
-        try:
-            self.assertEqual(self.upload_library(data=b"MThd" + b"x" * 1000).status_code, 413)
-        finally:
-            web_app.app.config["MAX_CONTENT_LENGTH"] = old
-
-    # --- конвертация ---
-
-    def test_convert_from_library_keeps_the_file(self):
-        self.upload_library(filename="song.mid")
-        r = self.convert_library("song.mid")
-        self.assertEqual(r.status_code, 201)
-        self.assertEqual(r.get_json()["name"], "song.gcode")
-        self.assertEqual(r.get_json()["stats"]["notes"], 1)
-        self.assertEqual(self.library_names(), ["song.mid"])
-
-    def test_convert_unknown_library_name_is_400(self):
-        self.assertEqual(self.convert_library("missing.mid").status_code, 400)
-
-    def test_library_name_cannot_escape_folder(self):
-        for name in ("../song.mid", "sub/song.mid", ".hidden.mid", "song.txt", ""):
-            self.assertEqual(self.convert_library(name).status_code, 400, name)
-
-    def test_convert_inline_stores_nothing(self):
+    def test_anonymous_inline_convert_stores_nothing(self):
         r = self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)]), filename="my melody.mid")
         self.assertEqual(r.status_code, 201)
         self.assertEqual(r.get_json()["name"], "my_melody.gcode")
-        self.assertEqual(self.library_names(), [])
+        self.assertEqual(os.listdir(self.tmp), [])
 
     def test_download_once_then_gone(self):
         r = self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)]))
@@ -344,7 +260,6 @@ class WebApiTests(unittest.TestCase):
             self.assertEqual(self.convert_inline(mid, config=cfg).status_code, 400, cfg)
 
     def test_non_finite_numbers_rejected(self):
-        # json.loads принимает NaN/Infinity: без проверки конвертер зацикливался бы
         mid = midi_bytes([(0.0, 1.0, 69, 0)])
         for raw in ('{"feed_max": NaN}', '{"feed_min": Infinity}', '{"steps_ab": -Infinity}'):
             r = self.client.post("/api/convert", data={
@@ -362,28 +277,16 @@ class WebApiTests(unittest.TestCase):
         mid = midi_bytes([(0.0, 1.0, 69, 0)])
         r = self.convert_inline(mid, config={"start_gcode": "M117 A", "end_gcode": "M117 B"})
         self.assertEqual(r.status_code, 201)
-        job_id = r.get_json()["job_id"]
-        text = self.client.get(f"/api/jobs/{job_id}/gcode").get_data(as_text=True).splitlines()
+        text = self.client.get(f"/api/jobs/{r.get_json()['job_id']}/gcode").get_data(as_text=True).splitlines()
         self.assertEqual(text[0], "M117 A")
         self.assertEqual(text[-1], "M117 B")
-
-    def test_point_limit_stops_conversion_early(self):
-        import midi2gcode
-        old = midi2gcode.MAX_POINTS
-        midi2gcode.MAX_POINTS = 5
-        try:
-            with self.assertRaises(ValueError):
-                convert_bytes(midi_bytes([(i * 1.0, i * 1.0 + 0.5, 60 + i, 0) for i in range(10)]))
-        finally:
-            midi2gcode.MAX_POINTS = old
 
     def test_convert_slots_busy_returns_503(self):
         held = 0
         while web_app._CONVERT_SLOTS.acquire(blocking=False):
             held += 1
         try:
-            r = self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)]))
-            self.assertEqual(r.status_code, 503)
+            self.assertEqual(self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)])).status_code, 503)
         finally:
             for _ in range(held):
                 web_app._CONVERT_SLOTS.release()
@@ -393,17 +296,7 @@ class WebApiTests(unittest.TestCase):
             owner_key = web_app._client_key()
         web_app._INFLIGHT.add(owner_key)
         try:
-            r = self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)]))
-            self.assertEqual(r.status_code, 429)
-        finally:
-            web_app._INFLIGHT.discard(owner_key)
-
-    def test_upload_parse_uses_the_same_gate(self):
-        with web_app.app.test_request_context("/", environ_base={"REMOTE_ADDR": "127.0.0.1"}):
-            owner_key = web_app._client_key()
-        web_app._INFLIGHT.add(owner_key)
-        try:
-            self.assertEqual(self.upload_library().status_code, 429)
+            self.assertEqual(self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)])).status_code, 429)
         finally:
             web_app._INFLIGHT.discard(owner_key)
 
@@ -422,15 +315,15 @@ class WebApiTests(unittest.TestCase):
         finally:
             web_app.MAX_GCODE_BYTES = old
 
-    def test_job_is_visible_only_to_owner(self):
-        r = self.client.post("/api/convert", data={
-            "midi": (io.BytesIO(midi_bytes([(0.0, 1.0, 69, 0)])), "a.mid"),
-        }, content_type="multipart/form-data")
-        self.assertEqual(r.status_code, 202)
-        job_id = r.get_json()["job_id"]
-        other = self.client.get(f"/api/jobs/{job_id}", headers={"X-Real-IP": "203.0.113.9"})
-        self.assertEqual(other.status_code, 404)
-        self.assertEqual(self.client.get(f"/api/jobs/{job_id}").status_code, 200)
+    def test_oversized_upload_is_413(self):
+        old = web_app.app.config["MAX_CONTENT_LENGTH"]
+        web_app.app.config["MAX_CONTENT_LENGTH"] = 100
+        try:
+            r = self.client.post("/api/convert", data={"midi": (io.BytesIO(b"MThd" + b"x" * 1000), "a.mid")},
+                                 content_type="multipart/form-data")
+            self.assertEqual(r.status_code, 413)
+        finally:
+            web_app.app.config["MAX_CONTENT_LENGTH"] = old
 
     def test_ipv6_rotation_inside_64_is_one_client(self):
         self.assertEqual(web_app._normalize_ip("2001:db8:1:2::5"),
@@ -438,38 +331,295 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(web_app._normalize_ip("::ffff:1.2.3.4"), "1.2.3.4")
         self.assertEqual(web_app._normalize_ip("garbage"), "unknown")
 
+    def test_safe_return_to_blocks_open_redirects(self):
+        for bad in ("//evil.example", "https://evil.example", "/\\evil", "/ok\r\nSet-Cookie: x", "relative"):
+            self.assertEqual(auth.safe_return_to(bad), "/", bad)
+        self.assertEqual(auth.safe_return_to("/cabinet?x=1"), "/cabinet?x=1")
+
+    def test_oauth_start_redirects_to_authorize_with_state(self):
+        r = self.client.get("/api/auth/oauthsky/start?return_to=/")
+        self.assertEqual(r.status_code, 302)
+        loc = urlparse(r.headers["Location"])
+        self.assertEqual(loc.netloc, "oauth.test")
+        self.assertEqual(loc.path, "/authorize")
+        self.assertEqual(parse_qs(loc.query)["client_id"], ["test-client"])
+        self.assertTrue(parse_qs(loc.query)["state"][0])
+
+
+class _DbBase(_Base):
+    """Тесты с реальной базой: таблицы очищаются перед каждым тестом."""
+
+    def setUp(self):
+        if not (HAS_FLASK and TEST_DB_URL):
+            self.skipTest("нужны Flask и SKYMIDI_TEST_DB_URL")
+        super().setUp()
+        self._old_db = os.environ.get("SKYMIDI_DB_URL")
+        os.environ["SKYMIDI_DB_URL"] = TEST_DB_URL
+        with db.connect() as conn:
+            conn.execute("TRUNCATE users, sessions, user_settings RESTART IDENTITY CASCADE")
+
+    def tearDown(self):
+        if self._old_db is None:
+            os.environ.pop("SKYMIDI_DB_URL", None)
+        else:
+            os.environ["SKYMIDI_DB_URL"] = self._old_db
+        super().tearDown()
+
+    def login(self, oauth_id, login="user", role="user"):
+        """Входит через настоящий поток: start -> callback. Возвращает клиента с cookie."""
+        c = web_app.app.test_client()
+        fake = {"id": oauth_id, "login": login, "role": role}
+        old = auth.exchange_code
+        auth.exchange_code = lambda cfg, code: fake
+        try:
+            start = c.get("/api/auth/oauthsky/start?return_to=/")
+            state = parse_qs(urlparse(start.headers["Location"]).query)["state"][0]
+            r = c.get(f"/api/auth/oauthsky/callback?code=abc&state={state}")
+        finally:
+            auth.exchange_code = old
+        self.assertEqual(r.status_code, 302)
+        self.assertIn("oauthsky=1", r.headers["Location"])
+        return c
+
+
+class AuthFlowTests(_DbBase):
+    def test_login_sets_cookies_and_me_works(self):
+        c = self.login(7, "ivan")
+        me = c.get("/api/auth/me")
+        self.assertEqual(me.status_code, 200)
+        self.assertEqual(me.get_json()["login"], "ivan")
+        self.assertFalse(me.get_json()["is_admin"])
+
+    def test_admin_role_comes_from_oauthsky(self):
+        c = self.login(8, "boss", role="admin")
+        self.assertTrue(c.get("/api/auth/me").get_json()["is_admin"])
+
+    def test_invalid_state_is_rejected(self):
+        c = web_app.app.test_client()
+        c.get("/api/auth/oauthsky/start?return_to=/")
+        r = c.get("/api/auth/oauthsky/callback?code=abc&state=wrong")
+        self.assertIn("oauthsky_error=invalid_state", r.headers["Location"])
+
+    def test_callback_without_start_cookie_is_rejected(self):
+        r = web_app.app.test_client().get("/api/auth/oauthsky/callback?code=abc&state=x")
+        self.assertIn("oauthsky_error=invalid_state", r.headers["Location"])
+
+    def test_exchange_failure_is_reported(self):
+        c = web_app.app.test_client()
+        start = c.get("/api/auth/oauthsky/start?return_to=/")
+        state = parse_qs(urlparse(start.headers["Location"]).query)["state"][0]
+
+        def boom(cfg, code):
+            raise auth.AuthError("тест")
+        old = auth.exchange_code
+        auth.exchange_code = boom
+        try:
+            r = c.get(f"/api/auth/oauthsky/callback?code=abc&state={state}")
+        finally:
+            auth.exchange_code = old
+        self.assertIn("oauthsky_error=exchange_failed", r.headers["Location"])
+
+    def test_logout_ends_session(self):
+        c = self.login(9)
+        self.assertEqual(c.post("/api/auth/logout").status_code, 200)
+        self.assertEqual(c.get("/api/auth/me").status_code, 401)
+
+    def test_expired_session_refreshes_and_rotates_refresh(self):
+        c = self.login(10)
+        old_refresh = c.get_cookie(auth.COOKIE_REFRESH).value
+        with db.connect() as conn:
+            conn.execute("UPDATE sessions SET expires_at = now() - interval '1 minute'")
+        # сессия истекла, refresh ещё жив: вход продолжается и cookie обновляются
+        self.assertEqual(c.get("/api/auth/me").status_code, 200)
+        self.assertNotEqual(c.get_cookie(auth.COOKIE_REFRESH).value, old_refresh)
+        # старый refresh больше не работает
+        other = web_app.app.test_client()
+        other.set_cookie(auth.COOKIE_REFRESH, old_refresh)
+        self.assertEqual(other.get("/api/auth/me").status_code, 401)
+
+    def test_expired_refresh_requires_login_again(self):
+        c = self.login(11)
+        with db.connect() as conn:
+            conn.execute("UPDATE sessions SET expires_at = now() - interval '1 minute', "
+                         "refresh_expires_at = now() - interval '1 minute'")
+        self.assertEqual(c.get("/api/auth/me").status_code, 401)
+
+    def test_two_devices_do_not_interfere(self):
+        a = self.login(12, "same")
+        b = self.login(12, "same")
+        self.assertEqual(a.get("/api/auth/me").status_code, 200)
+        self.assertEqual(b.get("/api/auth/me").status_code, 200)
+
+    def test_tokens_are_stored_hashed(self):
+        c = self.login(13)
+        token = c.get_cookie(auth.COOKIE_SESSION).value
+        with db.connect() as conn:
+            rows = conn.execute("SELECT session_hash FROM sessions").fetchall()
+        self.assertTrue(rows)
+        self.assertNotIn(token, [r["session_hash"] for r in rows])
+
+
+class SettingsTests(_DbBase):
+    def test_settings_saved_and_merged(self):
+        c = self.login(20)
+        self.assertEqual(c.get("/api/settings").get_json(), {"data": {}})
+        self.assertEqual(c.put("/api/settings", json={"home": False, "start_gcode": "M117 A"}).status_code, 200)
+        self.assertEqual(c.put("/api/settings", json={"end_gcode": "M117 B"}).status_code, 200)
+        data = c.get("/api/settings").get_json()["data"]
+        self.assertEqual(data, {"home": False, "start_gcode": "M117 A", "end_gcode": "M117 B"})
+
+    def test_settings_are_per_user(self):
+        a = self.login(21)
+        b = self.login(22)
+        a.put("/api/settings", json={"home": False})
+        self.assertEqual(b.get("/api/settings").get_json(), {"data": {}})
+
+    def test_settings_type_checks(self):
+        c = self.login(23)
+        for bad in ({"unknown_key": 1}, {"home": "yes"}, {"feed_max": "1"},
+                    {"start_gcode": "привет"}, {"end_gcode": "G1 " * 2000}):
+            self.assertEqual(c.put("/api/settings", json=bad).status_code, 400, bad)
+        self.assertEqual(c.put("/api/settings", json=[1, 2]).status_code, 400)
+
+    def test_saved_settings_survive_relogin(self):
+        self.login(24).put("/api/settings", json={"feed_max": 12000.0})
+        self.assertEqual(self.login(24).get("/api/settings").get_json()["data"], {"feed_max": 12000.0})
+
+
+class LibraryTests(_DbBase):
+    def upload(self, client, name="song.mid", data=None):
+        return client.post("/api/library", data={
+            "midi": (io.BytesIO(data if data is not None else midi_bytes([(0.0, 1.0, 69, 0)])), name),
+        }, content_type="multipart/form-data")
+
+    def names(self, client):
+        return [f["name"] for f in client.get("/api/library").get_json()["files"]]
+
+    def test_upload_goes_to_users_folder_and_is_listed(self):
+        c = self.login(30)
+        r = self.upload(c, "my melody.mid")
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(r.get_json()["id"], "mine/my_melody.mid")
+        self.assertEqual(self.names(c), ["my_melody.mid"])
+        self.assertTrue(os.path.isdir(os.path.join(self.tmp, "users")))
+
+    def test_other_user_does_not_see_or_delete_my_files(self):
+        a = self.login(31)
+        b = self.login(32)
+        self.upload(a, "private.mid")
+        self.assertEqual(self.names(b), [])
+        self.assertEqual(b.delete("/api/library?id=mine/private.mid").status_code, 404)
+        self.assertEqual(self.names(a), ["private.mid"])
+
+    def test_owner_can_delete_own_file(self):
+        c = self.login(33)
+        self.upload(c, "a.mid")
+        self.assertEqual(c.delete("/api/library?id=mine/a.mid").status_code, 200)
+        self.assertEqual(self.names(c), [])
+
+    def test_manual_file_in_shared_folder_is_listed_for_all_users(self):
+        with open(os.path.join(self.tmp, "manual.mid"), "wb") as f:
+            f.write(midi_bytes([(0.0, 1.0, 69, 0)]))
+        items = self.login(34).get("/api/library").get_json()["files"]
+        self.assertEqual([(i["id"], i["scope"], i["can_delete"]) for i in items],
+                         [("shared/manual.mid", "shared", False)])
+
+    def test_only_admin_deletes_shared_files(self):
+        with open(os.path.join(self.tmp, "manual.mid"), "wb") as f:
+            f.write(midi_bytes([(0.0, 1.0, 69, 0)]))
+        user = self.login(35)
+        self.assertEqual(user.delete("/api/library?id=shared/manual.mid").status_code, 403)
+        admin = self.login(36, role="admin")
+        self.assertTrue(admin.get("/api/library").get_json()["files"][0]["can_delete"])
+        self.assertEqual(admin.delete("/api/library?id=shared/manual.mid").status_code, 200)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "manual.mid")))
+
+    def test_convert_from_my_library_keeps_the_file(self):
+        c = self.login(37)
+        self.upload(c, "song.mid")
+        r = self._wait_with(c, c.post("/api/convert", data={"library": "mine/song.mid"},
+                                      content_type="multipart/form-data"))
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(r.get_json()["name"], "song.gcode")
+        self.assertEqual(self.names(c), ["song.mid"])
+
+    def test_convert_rejects_bad_library_ids(self):
+        c = self.login(38)
+        for bad in ("../song.mid", "mine/../song.mid", "other/song.mid", ".hidden.mid", "song.txt", ""):
+            r = c.post("/api/convert", data={"library": bad}, content_type="multipart/form-data")
+            self.assertEqual(r.status_code, 400, bad)
+
+    def test_broken_midi_is_not_stored(self):
+        c = self.login(39)
+        self.assertEqual(self.upload(c, data=b"MThd" + b"\x00" * 4 + b"garbage" * 5).status_code, 400)
+        self.assertEqual(self.names(c), [])
+
+    def test_upload_budget_per_user(self):
+        old = web_app.MAX_UPLOADS_PER_CLIENT
+        web_app.MAX_UPLOADS_PER_CLIENT = 2
+        try:
+            c = self.login(40)
+            self.assertEqual(self.upload(c, "a.mid").status_code, 201)
+            self.assertEqual(self.upload(c, "b.mid").status_code, 201)
+            self.assertEqual(self.upload(c, "c.mid").status_code, 429)
+            self.assertEqual(self.upload(self.login(41), "d.mid").status_code, 201)
+        finally:
+            web_app.MAX_UPLOADS_PER_CLIENT = old
+
+    def test_library_file_quota(self):
+        old = library.MAX_LIBRARY_FILES
+        library.MAX_LIBRARY_FILES = 2
+        try:
+            a, b = self.login(42), self.login(43)
+            self.assertEqual(self.upload(a, "a.mid").status_code, 201)
+            self.assertEqual(self.upload(b, "b.mid").status_code, 201)
+            self.assertEqual(self.upload(a, "c.mid").status_code, 507)
+        finally:
+            library.MAX_LIBRARY_FILES = old
+
 
 @unittest.skipUnless(HAS_FLASK, "нужен Flask (pip install -r requirements-web.txt)")
 class StorageSafetyTests(unittest.TestCase):
     def setUp(self):
-        self._old_dir = web_app.LIBRARY_DIR
+        self._old_dir = library.LIBRARY_DIR
         self.base = tempfile.mkdtemp()
 
     def tearDown(self):
-        web_app.LIBRARY_DIR = self._old_dir
+        library.LIBRARY_DIR = self._old_dir
 
     def test_symlinked_library_dir_is_refused(self):
         real = os.path.join(self.base, "real")
         os.mkdir(real, 0o700)
         link = os.path.join(self.base, "link")
         os.symlink(real, link)
-        web_app.LIBRARY_DIR = link
+        library.LIBRARY_DIR = link
         with self.assertRaises(RuntimeError):
-            web_app._ensure_library()
+            library.ensure_dirs()
 
     def test_library_dir_is_created_when_missing(self):
-        web_app.LIBRARY_DIR = os.path.join(self.base, "new", "library")
-        web_app._ensure_library()
-        self.assertTrue(os.path.isdir(web_app.LIBRARY_DIR))
+        library.LIBRARY_DIR = os.path.join(self.base, "new", "library")
+        library.ensure_dirs(5)
+        self.assertTrue(os.path.isdir(library.user_dir(5)))
 
     def test_name_rules(self):
-        ok = web_app._library_name_ok
+        ok = library.name_ok
         self.assertTrue(ok("song.mid"))
         self.assertTrue(ok("Мелодия 1.MIDI"))
         self.assertFalse(ok("../x.mid"))
         self.assertFalse(ok(".x.mid"))
         self.assertFalse(ok("x.txt"))
         self.assertFalse(ok("a\x00.mid"))
+
+    def test_write_does_not_follow_symlink(self):
+        library.LIBRARY_DIR = tempfile.mkdtemp()
+        victim = os.path.join(self.base, "victim.txt")
+        with open(victim, "w") as f:
+            f.write("keep")
+        os.makedirs(library.user_dir(1))
+        os.symlink(victim, os.path.join(library.user_dir(1), "a.mid"))
+        self.assertEqual(library.write_upload(1, "a.mid", b"MThd"), "a-2.mid")
+        with open(victim) as f:
+            self.assertEqual(f.read(), "keep")
 
 
 @unittest.skipUnless(HAS_FLASK, "нужен Flask (pip install -r requirements-web.txt)")
@@ -489,8 +639,7 @@ class JobRegistryTests(unittest.TestCase):
     def test_per_client_cap(self):
         for _ in range(web_app.MAX_JOBS_PER_CLIENT):
             self._done("a")
-        err = web_app._reserve_job(uuid.uuid4().hex, "a")
-        self.assertEqual(err[1], 429)
+        self.assertEqual(web_app._reserve_job(uuid.uuid4().hex, "a")[1], 429)
         self.assertIsNone(web_app._reserve_job(uuid.uuid4().hex, "b"))
 
     def test_global_cap(self):

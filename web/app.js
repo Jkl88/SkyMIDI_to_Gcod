@@ -37,9 +37,20 @@
 
   const NUMERIC = [...LEFT, ...RIGHT].map((f) => f.key);
   const BOOL = OPTIONS.map((o) => o.key);
+  const TEXT = ["start_gcode", "end_gcode"];
   const MAX_UPLOAD = 256 * 1024;
   const POLL_MS = 300;
+  const SAVE_DELAY_MS = 600;
   const SVG_NS = "http://www.w3.org/2000/svg";
+  // Понятные тексты для кодов ошибок, которые приходят после входа
+  const LOGIN_ERRORS = {
+    disabled: "Вход через SkyKraft временно недоступен",
+    denied: "Вход отменён",
+    invalid_state: "Вход не завершён. Нажмите «Войти» ещё раз",
+    no_code: "Вход не завершён. Нажмите «Войти» ещё раз",
+    exchange_failed: "Не удалось подтвердить вход в SkyKraft",
+    server_error: "Ошибка сервера при входе",
+  };
 
   const $ = (sel) => document.querySelector(sel);
   const el = (tag, props = {}, children = []) => {
@@ -64,12 +75,14 @@
   // ---------- Состояние ----------
   const state = {
     defaults: {},
-    library: [],    // файлы из папки на сервере: { id, name, size, modified }
-    midi: null,     // выбранный для конвертации: { source: "library", name } или { source: "file", name, file }
+    user: null,     // вошедший пользователь: { login, role, is_admin } или null
+    library: [],    // файлы библиотеки для вошедших: { id, name, scope, size, modified, can_delete }
+    midi: null,     // выбранный файл: { source: "library", id, name } или { source: "file", name, file }
     gcode: null,    // готовый результат: { job_id, name }
     busy: false,    // идёт конвертация или скачивание
     job: null,      // { id, cfgKey } — текущее фоновое задание
     kind: "",       // последний тип сообщения: "", "ok", "error"
+    saveTimer: null,
   };
 
   // ---------- Вкладки ----------
@@ -77,6 +90,8 @@
     btn.addEventListener("click", () => showTab(btn.dataset.tab));
   });
   function showTab(name) {
+    // Вкладка MIDI-файлов существует только для вошедших
+    if (name === "files" && !state.user) name = "converter";
     document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.id === "tab-" + name));
     closeTip();
@@ -98,10 +113,70 @@
     pill.lastElementChild.textContent = error ? "Ошибка" : state.busy ? "Конвертация…" : "Готов к работе";
   }
 
-  // ---------- Библиотека: список берётся с сервера при каждом открытии ----------
+  // ---------- Вход: кнопка в шапке, вкладка и библиотека только для вошедших ----------
+  // Проверяем сессию всегда: cookie могли выдать до того, как вход отключили
+  async function loadSession() {
+    try {
+      const resp = await fetch("/api/auth/me");
+      if (resp.ok) state.user = await resp.json();
+    } catch (_) { /* без входа работаем как аноним */ }
+  }
+
+  function renderAuth(enabled) {
+    const box = $("#authBox");
+    box.textContent = "";
+    if (state.user) {
+      const who = el("span", { className: "auth-user" }, [
+        el("span", { className: "login", textContent: state.user.login, title: state.user.login }),
+        state.user.is_admin ? el("span", { className: "role", textContent: "админ" }) : null,
+      ].filter(Boolean));
+      const logout = el("button", { type: "button", className: "btn-link", textContent: "Выйти" });
+      logout.addEventListener("click", logoutUser);
+      box.append(who, logout);
+    } else if (enabled) {
+      box.append(el("a", { className: "btn btn-blue btn-login", href: "/api/auth/oauthsky/start?return_to=/",
+        textContent: "Войти через SkyKraft" }));
+    }
+    $("#navFiles").hidden = !state.user;
+    if (!state.user && document.querySelector(".nav-btn.active")?.dataset.tab === "files") showTab("converter");
+    const hint = $("#saveHint");
+    hint.textContent = state.user ? "" : "Войдите, чтобы настройки сохранялись";
+  }
+
+  async function logoutUser() {
+    try { await fetch("/api/auth/logout", { method: "POST" }); } catch (_) { /* всё равно выходим в интерфейсе */ }
+    location.href = "/";
+  }
+
+  // Сессия истекла на сервере: переключаем интерфейс в режим гостя
+  function sessionLost() {
+    if (!state.user) return;
+    state.user = null;
+    state.library = [];
+    state.midi = state.midi && state.midi.source === "file" ? state.midi : null;
+    renderAuth(true);
+    renderList();
+    renderConverter();
+    message("Сессия истекла. Войдите снова, чтобы работать с библиотекой и сохранять настройки", "error");
+  }
+
+  // Возврат со входа: ?oauthsky=1 или ?oauthsky_error=...
+  function handleLoginReturn() {
+    const params = new URLSearchParams(location.search);
+    if (params.has("oauthsky") || params.has("oauthsky_error")) {
+      const code = params.get("oauthsky_error");
+      if (code) message(LOGIN_ERRORS[code] || "Не удалось войти", "error");
+      else if (state.user) message(`Вы вошли как ${state.user.login}`, "ok");
+      history.replaceState(null, "", "/");
+    }
+  }
+
+  // ---------- Библиотека (только для вошедших) ----------
   async function loadLibrary() {
+    if (!state.user) return;
     try {
       const resp = await fetch("/api/library");
+      if (resp.status === 401) return sessionLost();
       if (!resp.ok) throw new Error(`Ошибка сервера (${resp.status})`);
       const data = await resp.json();
       state.library = data.files || [];
@@ -111,9 +186,9 @@
     renderList();
   }
 
-  // Загрузка на вкладке «MIDI-файлы»: файл попадает в папку библиотеки на сервере
+  // Загрузка на вкладке «MIDI-файлы»: файл сохраняется в папку пользователя на сервере
   async function uploadToLibrary(file) {
-    if (!file) return;
+    if (!file || !state.user) return;
     if (file.size > MAX_UPLOAD) {
       message(`Файл больше ${MAX_UPLOAD / 1024} КБ`, "error");
       return;
@@ -123,23 +198,44 @@
     message("Загружаем файл…");
     try {
       const resp = await fetch("/api/library", { method: "POST", body });
+      if (resp.status === 401) return sessionLost();
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(data.error || `Ошибка сервера (${resp.status})`);
-      message(`Добавлено в библиотеку: ${data.name}`, "ok");
+      message(`Добавлено в ваши файлы: ${data.name}`, "ok");
     } catch (err) {
       message(err.message, "error");
     }
     await loadLibrary();
   }
 
+  // Удаление своего файла или общего (для администратора)
+  async function deleteLibraryItem(item) {
+    if (!window.confirm(`Удалить файл «${item.name}»?`)) return;
+    try {
+      const resp = await fetch(`/api/library?id=${encodeURIComponent(item.id)}`, { method: "DELETE" });
+      if (resp.status === 401) return sessionLost();
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || `Ошибка сервера (${resp.status})`);
+      if (state.midi && state.midi.id === item.id) {
+        state.midi = null;
+        await dropGcode();
+      }
+      message(`Удалено: ${item.name}`, "ok");
+    } catch (err) {
+      message(err.message, "error");
+    }
+    await loadLibrary();
+    renderConverter();
+  }
+
   // ---------- Выбор файла для конвертации ----------
-  async function selectLibrary(name) {
+  async function selectLibrary(item) {
     if (state.busy) {
       message("Дождитесь окончания конвертации", "error");
       return;
     }
     await dropGcode();
-    state.midi = { source: "library", name };
+    state.midi = { source: "library", id: item.id, name: item.name };
     message("");
     renderConverter();
   }
@@ -174,6 +270,12 @@
     dropGcode();
     message("");
     renderConverter();
+  }
+
+  // Любое изменение формы: сбрасываем результат и откладываем сохранение настроек
+  function onFormChange() {
+    resetConversion();
+    scheduleSave();
   }
 
   // ---------- Рендер конвертера ----------
@@ -213,22 +315,31 @@
     btn.style.setProperty("--p", String(v));
   }
 
-  // ---------- Список библиотеки: только просмотр и выбор, удалять — на сервере ----------
+  // ---------- Список библиотеки на вкладке «MIDI-файлы» ----------
   function renderList() {
     const ul = $("#midiList");
     ul.textContent = "";
     $("#midiEmpty").hidden = state.library.length > 0;
     for (const item of state.library) {
       const when = new Date(item.modified * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+      const meta = el("span", { className: "midi-meta", textContent: `${(item.size / 1024).toFixed(1)} КБ · ${when}` });
+      const badge = el("span", { className: "scope " + item.scope, textContent: item.scope === "shared" ? "общий" : "мой" });
       const convert = el("button", { type: "button", className: "btn btn-blue btn-small", textContent: "Конвертировать" });
       convert.addEventListener("click", async () => {
-        await selectLibrary(item.name);
-        if (state.midi && state.midi.name === item.name) showTab("converter");
+        await selectLibrary(item);
+        if (state.midi && state.midi.id === item.id) showTab("converter");
       });
+      const actions = [convert];
+      if (item.can_delete) {
+        const del = el("button", { type: "button", className: "btn-danger", textContent: "×", title: "Удалить файл",
+          "aria-label": "Удалить " + item.name });
+        del.addEventListener("click", () => deleteLibraryItem(item));
+        actions.push(del);
+      }
       ul.append(el("li", {}, [
         el("span", { className: "midi-name", textContent: item.name, title: item.name }),
-        el("span", { className: "midi-meta", textContent: `${(item.size / 1024).toFixed(1)} КБ · ${when}` }),
-        convert,
+        el("span", { className: "midi-tags" }, [badge, meta]),
+        ...actions,
       ]));
     }
   }
@@ -236,7 +347,7 @@
   // ---------- Параметры ----------
   function paramRow(f) {
     const input = el("input", { type: "number", step: "any", id: "p-" + f.key, name: f.key });
-    input.addEventListener("input", () => { input.classList.remove("invalid"); resetConversion(); });
+    input.addEventListener("input", () => { input.classList.remove("invalid"); onFormChange(); });
     const info = helpButton(f.label, f.help);
     return el("div", { className: "prow" }, [
       icon(f.icon, "pico"),
@@ -248,7 +359,7 @@
 
   function optionRow(o) {
     const cb = el("input", { type: "checkbox", id: "o-" + o.key, name: o.key });
-    cb.addEventListener("change", resetConversion);
+    cb.addEventListener("change", onFormChange);
     return el("label", { className: "option" }, [cb, el("span", { textContent: o.label }), helpButton(o.label, o.help)]);
   }
 
@@ -323,13 +434,68 @@
     return cfg;
   }
 
+  // ---------- Сохранение настроек вошедшего пользователя ----------
+  // Сохраняем только корректные числа: недописанное поле не портит сохранённое значение
+  function collectSettings() {
+    const data = {};
+    for (const key of NUMERIC) {
+      const num = Number($("#p-" + key).value.trim().replace(",", "."));
+      if ($("#p-" + key).value.trim() !== "" && Number.isFinite(num)) data[key] = num;
+    }
+    for (const key of BOOL) data[key] = $("#o-" + key).checked;
+    for (const key of TEXT) data[key] = $("#" + (key === "start_gcode" ? "startGcode" : "endGcode")).value;
+    return data;
+  }
+
+  function scheduleSave() {
+    if (!state.user) return;
+    clearTimeout(state.saveTimer);
+    $("#saveHint").textContent = "Сохранение…";
+    state.saveTimer = setTimeout(saveSettings, SAVE_DELAY_MS);
+  }
+
+  async function saveSettings() {
+    if (!state.user) return;
+    try {
+      const resp = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(collectSettings()),
+      });
+      if (resp.status === 401) return sessionLost();
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        throw new Error(data.error || `Ошибка сохранения (${resp.status})`);
+      }
+      $("#saveHint").textContent = "Сохранено";
+    } catch (err) {
+      $("#saveHint").textContent = "";
+      message(err.message, "error");
+    }
+  }
+
+  async function loadSettings() {
+    if (!state.user) return;
+    try {
+      const resp = await fetch("/api/settings");
+      if (resp.status === 401) return sessionLost();
+      if (!resp.ok) return;
+      const { data } = await resp.json();
+      if (data && Object.keys(data).length) {
+        fillForm(state.defaults);
+        fillForm(data);
+      }
+      $("#saveHint").textContent = "Сохранено";
+    } catch (_) { /* оставляем значения по умолчанию */ }
+  }
+
   $("#resetBtn").addEventListener("click", () => {
     fillForm(state.defaults);
-    resetConversion();
+    onFormChange();
     message("Значения сброшены к умолчаниям");
   });
-  $("#startGcode").addEventListener("input", resetConversion);
-  $("#endGcode").addEventListener("input", resetConversion);
+  $("#startGcode").addEventListener("input", onFormChange);
+  $("#endGcode").addEventListener("input", onFormChange);
 
   // ---------- Пояснения по «?» (одна плашка на страницу) ----------
   const tip = $("#tip");
@@ -367,7 +533,7 @@
     if (file) await selectLocalFile(file);
   });
 
-  // ---------- Загрузка на вкладке «MIDI-файлы» (в библиотеку на сервере) ----------
+  // ---------- Загрузка на вкладке «MIDI-файлы» ----------
   $("#uploadBtn").addEventListener("click", () => $("#uploadInput").click());
   $("#uploadInput").addEventListener("change", async (e) => {
     const file = e.target.files[0];
@@ -400,7 +566,7 @@
     const body = new FormData();
     body.append("config", JSON.stringify(config));
     if (state.midi.source === "library") {
-      body.append("library", state.midi.name);
+      body.append("library", state.midi.id);
     } else {
       body.append("midi", state.midi.file, state.midi.name);
     }
@@ -411,6 +577,10 @@
     renderConverter();
     try {
       const resp = await fetch("/api/convert", { method: "POST", body });
+      if (resp.status === 401) {
+        sessionLost();
+        throw new Error("Войдите, чтобы конвертировать файлы из библиотеки");
+      }
       const data = await resp.json().catch(() => ({}));
       if (resp.status !== 202) {
         if (state.midi.source === "library" && /библиотек/.test(data.error || "")) {
@@ -511,14 +681,25 @@
 
   // ---------- Старт ----------
   async function init() {
+    let enabled = false;
+    try {
+      enabled = !!(await (await fetch("/api/auth/config")).json()).enabled;
+    } catch (_) { /* вход недоступен: остаётся конвертер для всех */ }
     try {
       state.defaults = await (await fetch("/api/defaults")).json();
     } catch (_) {
       message("Нет связи с сервером", "error");
     }
+    await loadSession();
     buildForm();
+    renderAuth(enabled);
+    handleLoginReturn();
     renderConverter();
-    loadLibrary();
+    if (state.user) {
+      await loadSettings();
+      await loadLibrary();
+    }
+    renderList();
   }
   init();
 })();

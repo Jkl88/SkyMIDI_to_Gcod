@@ -40,13 +40,14 @@ python gui.py
 
 ### Веб-версия (midi.skykraft.su)
 
-Тот же конвертер (`midi2gcode.py`) за веб-интерфейсом на Flask. Файлы не сохраняются на диск: MIDI читается из памяти, G-code отдаётся браузеру как скачивание.
+Тот же конвертер (`midi2gcode.py`) за веб-интерфейсом на Flask. Конвертация не пишет MIDI на диск; сохраняются только библиотека вошедших пользователей и их настройки (см. «Вход и доступ»).
 
 Локальный запуск:
 
 ```
 pip install -r requirements-web.txt
 python web_app.py          # http://127.0.0.1:8000
+# без базы и OAuth работает режим гостя; для входа задать SKYMIDI_DB_URL и SKYMIDI_OAUTHSKY_*
 ```
 
 Деплой на сервер (как остальные сервисы: systemd + Caddy):
@@ -61,18 +62,67 @@ sudo cp deploy/caddy/midi.conf /etc/caddy/sites/
 sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
 ```
 
-Хранение:
-- **Библиотека** — папка `SKYMIDI_LIBRARY_DIR` (на сервере `/var/lib/skymidi/library`, локально `midi_library/`). Список берётся с диска при каждом открытии вкладки «MIDI-файлы», поэтому файл, положенный в папку вручную, сразу виден. Удаляется только вручную, автоматической очистки нет. Кнопки удаления в интерфейсе нет.
-- **Конвертер** — MIDI, который не загружен в библиотеку, на диск не пишется: файл отправляется на сервер на время конвертации. Готовый G-code хранится в памяти сервера до скачивания, но не дольше 30 минут (`SKYMIDI_TTL_S`), затем удаляется.
+## Вход и доступ
 
-API:
+Конвертер доступен всем. Вход через **OAuthSky** (`oauth.skykraft.su`) открывает вкладку «MIDI-файлы» и сохранение настроек.
 
-- `GET /api/library` — список файлов библиотеки `{files: [{id, name, size, modified}]}`
-- `POST /api/library` — загрузка MIDI в библиотеку (multipart `midi`), ответ `201 {id, name, size}`
-- `POST /api/convert` — поле `library` (имя файла из библиотеки) или файл `midi`, плюс `config` (JSON с параметрами `Config`, в том числе `start_gcode` и `end_gcode`); ответ `202 {job_id}`
-- `GET /api/jobs/<job_id>` — `{status: running|done|error, progress}`; при `done` добавляются `name`, `stats`; видно только тому клиенту, который запустил задание
-- `GET /api/jobs/<job_id>/gcode` — скачивание готового G-code; после скачивания результат удаляется из памяти
-- `DELETE /api/jobs/<job_id>` — отбросить результат (например, после смены параметров)
+| | Без входа | После входа |
+|---|---|---|
+| Конвертер (свой MIDI с компьютера) | да | да |
+| Вкладка «MIDI-файлы», загрузка | нет | да (в свою папку) |
+| Удаление файлов | нет | свои файлы; общие — только админ |
+| Настройки, опции, начальный/конечный G-code | не сохраняются | сохраняются в базе, на любом устройстве |
+
+Схема: как в `OAuthSky/docs/INTEGRATION.md` (authorization code). После входа SkyMIDI выдаёт свои HTTP-only cookie: `skymidi_session` (15 мин) и `skymidi_refresh` (30 дней, при каждом обновлении меняется). Токены в базе хранятся хешами. Роль `admin` берётся из OAuthSky.
+
+### Подключение OAuthSky (один раз)
+
+1. Войти на `https://oauth.skykraft.su` под учёткой с ролью `admin`, открыть `/admin`, создать клиента:
+   - **Название:** `SkyMIDI`
+   - **Redirect URI:** `https://midi.skykraft.su/api/auth/oauthsky/callback`
+2. Скопировать `CLIENT_ID` и `CLIENT_SECRET` (секрет показывается один раз) в `/etc/skymidi/skymidi.env`:
+   ```
+   SKYMIDI_OAUTHSKY_CLIENT_ID=...
+   SKYMIDI_OAUTHSKY_CLIENT_SECRET=...
+   ```
+3. `sudo systemctl restart skymidi`. Кнопка «Войти через SkyKraft» появится в шапке.
+
+Пока клиент не заведён, сайт работает в режиме гостя, кнопки входа нет.
+
+### База данных
+
+PostgreSQL, база `skymidi`, роль `skymidi`. Таблицы создаются сами при первом обращении: `users`, `sessions`, `user_settings`. Строка подключения — `SKYMIDI_DB_URL` в `/etc/skymidi/skymidi.env` (права 0600, не в репозитории). Без неё вход отключён.
+
+Тесты с базой: создать пустую базу `skymidi_test` и передать её в `SKYMIDI_TEST_DB_URL`. Без неё тесты входа и библиотеки пропускаются.
+
+### Хранение файлов
+
+- **Библиотека** — папка `SKYMIDI_LIBRARY_DIR` (на сервере `/var/lib/skymidi/library`, локально `midi_library/`):
+  - файлы прямо в папке — общие: видны всем вошедшим; положить туда можно вручную (`cp`), они появятся в списке без перезапуска; удалять их может админ;
+  - `users/<id>/` — загрузки пользователя: видит и удаляет только он.
+  Автоудаления нет.
+- **Конвертер** — MIDI с компьютера на диск не пишется: файл уходит на сервер только на время конвертации. Готовый G-code хранится в памяти сервера до скачивания, но не дольше 30 минут (`SKYMIDI_TTL_S`).
+
+### Лимиты
+
+- Загрузки в библиотеку: 30 файлов и 4 МБ в час на пользователя (в памяти, сбрасываются при рестарте); всего до 500 файлов и 200 МБ (`SKYMIDI_LIBRARY_MAX_FILES`, `SKYMIDI_LIBRARY_MAX_BYTES`).
+- Память готовых G-code: 16 МБ на клиента, 64 МБ всего.
+
+### API
+
+- `GET /api/auth/config` — `{enabled}`: включён ли вход.
+- `GET /api/auth/oauthsky/start?return_to=/` — редирект на OAuthSky.
+- `GET /api/auth/oauthsky/callback` — возврат с OAuthSky; ставит cookie и перенаправляет на `return_to?oauthsky=1`.
+- `GET /api/auth/me` — `{login, role, is_admin}` или 401.
+- `POST /api/auth/logout` — отзывает сессию.
+- `GET/PUT /api/settings` — настройки пользователя (частичное обновление), вход обязателен.
+- `GET /api/library` — список `{files: [{id, name, scope, size, modified, can_delete}]}`, вход обязателен. `id` вида `shared/имя.mid` или `mine/имя.mid`.
+- `POST /api/library` — загрузка в свою папку (multipart `midi`), вход обязателен.
+- `DELETE /api/library?id=...` — удаление; 403 для общих файлов не админа.
+- `POST /api/convert` — поля `library` (id из списка, только для вошедших) или файл `midi`, плюс `config` (JSON с параметрами `Config`, в том числе `start_gcode` и `end_gcode`); ответ `202 {job_id}`.
+- `GET /api/jobs/<job_id>` — `{status: running|done|error, progress}`; при `done` добавляются `name`, `stats`; видно только тому клиенту, который запустил задание.
+- `GET /api/jobs/<job_id>/gcode` — скачивание готового G-code; после скачивания результат удаляется из памяти.
+- `DELETE /api/jobs/<job_id>` — отбросить результат (например, после смены параметров).
 
 Ошибки — JSON `{"error": "..."}` с кодами 400/404/413/503/500.
 

@@ -3,13 +3,12 @@
 Запуск для разработки:  python web_app.py  (порт 8000)
 Продакшн:               waitress (см. deploy/skymidi.service)
 
-Хранение:
-- Библиотека: папка SKYMIDI_LIBRARY_DIR с MIDI-файлами. Список берётся с диска
-  при каждом открытии вкладки, поэтому файл, положенный в папку вручную, сразу
-  виден. Удаляется только вручную (rm на сервере), автоматической очистки нет.
-- Конвертер: MIDI, который не лежит в библиотеке, хранится только в памяти
-  запроса и на диск не пишется. Готовый G-code держится в памяти задания до
-  скачивания (или 30 мин), затем удаляется.
+Доступ:
+- Конвертер открыт всем: свой MIDI с компьютера, без сохранения на сервере.
+- Вход через OAuthSky (skymidi_auth.py). Вошедшие видят вкладку «MIDI-файлы»,
+  загружают и удаляют свои файлы и сохраняют настройки (skymidi_db.py).
+- Библиотека (library.py): общие файлы из папки и папки пользователей.
+- Готовый G-code держится в памяти задания до скачивания (не дольше 30 мин).
 """
 
 from __future__ import annotations
@@ -19,48 +18,54 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
-import stat
 import threading
 import time
 import uuid
 from contextlib import contextmanager
 from typing import Any, Dict, Optional, Tuple
 
-from flask import Flask, Response, jsonify, request, send_from_directory
+from flask import Flask, Response, g, jsonify, redirect, request, send_from_directory
+from psycopg.types.json import Jsonb
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from midi2gcode import CONVERT_DEADLINE_S, Config, ConvertTimeout, Stats, convert_bytes, parse_midi
+import library
+import skymidi_auth as auth
+import skymidi_db as db
+from midi2gcode import (
+    CONVERT_DEADLINE_S, MAX_CUSTOM_GCODE_CHARS, _CUSTOM_GCODE_RE,
+    Config, ConvertTimeout, Stats, convert_bytes, parse_midi,
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "web")
 
 # Лимит загрузки MIDI, байт. Типичный MIDI весит единицы-десятки КБ.
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", 256 * 1024))
-# Папка библиотеки: сюда кладут MIDI вручную или через вкладку «MIDI-файлы»
-LIBRARY_DIR = os.environ.get("SKYMIDI_LIBRARY_DIR") or os.path.join(BASE_DIR, "midi_library")
-# Предел библиотеки: защита диска от заполнения (файлы сами не удаляются)
-MAX_LIBRARY_FILES = int(os.environ.get("SKYMIDI_LIBRARY_MAX_FILES", 500))
-MAX_LIBRARY_BYTES = int(os.environ.get("SKYMIDI_LIBRARY_MAX_BYTES", 200 * 1024 * 1024))
 # Готовый G-code живёт в памяти не дольше этого срока (с)
 RESULT_TTL_S = int(os.environ.get("SKYMIDI_TTL_S", 30 * 60))
 # Общий предел памяти под готовый G-code
 MAX_RESULTS_BYTES = int(os.environ.get("SKYMIDI_MAX_RESULTS_BYTES", 64 * 1024 * 1024))
 # Память готовых результатов на одного клиента: один клиент не занимает всё
 MAX_RESULTS_PER_CLIENT_BYTES = int(os.environ.get("SKYMIDI_MAX_RESULTS_PER_CLIENT_BYTES", 16 * 1024 * 1024))
-# Загрузки в библиотеку на одного клиента за окно UPLOAD_WINDOW_S
+# Загрузки в библиотеку на одного пользователя за окно UPLOAD_WINDOW_S
 UPLOAD_WINDOW_S = 3600
 MAX_UPLOADS_PER_CLIENT = int(os.environ.get("SKYMIDI_MAX_UPLOADS_PER_CLIENT", 30))
 MAX_UPLOAD_BYTES_PER_CLIENT = int(os.environ.get("SKYMIDI_MAX_UPLOAD_BYTES_PER_CLIENT", 4 * 1024 * 1024))
 # Один G-code больше этого не сохраняем (защита от огромных мелодий)
 MAX_GCODE_BYTES = int(os.environ.get("SKYMIDI_MAX_GCODE_BYTES", 8 * 1024 * 1024))
+# В проде за HTTPS cookie помечаются Secure; локально (http) выключаем переменной
+COOKIE_SECURE = os.environ.get("SKYMIDI_COOKIE_SECURE", "1") == "1"
 # Сколько конвертаций одновременно держат память (G-code строится целиком)
 _CONVERT_SLOTS = threading.BoundedSemaphore(int(os.environ.get("SKYMIDI_CONVERT_SLOTS", 2)))
 # Клиенты, у которых сейчас идёт тяжёлая работа: не больше одной на клиента
 _INFLIGHT: set = set()
 _INFLIGHT_LOCK = threading.Lock()
+
+log = logging.getLogger("skymidi")
 
 
 class _Busy(Exception):
@@ -105,18 +110,21 @@ MAX_JOBS_PER_CLIENT = 10
 FINISHED_JOB_TTL_S = 120
 # Секрет для хеширования владельцев: ID клиентов в памяти не видны и не обратимы
 _OWNER_KEY = os.urandom(32)
-_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
-# Имя файла библиотеки: без путей, без скрытых файлов, с расширением MIDI
-_LIB_EXTS = (".mid", ".midi")
 
 app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
 
 _FIELDS = {f.name: f for f in dataclasses.fields(Config)}
+_DEFAULT_CFG = Config()
+# Поля настроек: типы берём из Config, чтобы не дублировать список
+_NUMERIC_KEYS = {n for n in _FIELDS if isinstance(getattr(_DEFAULT_CFG, n), (int, float))
+                 and not isinstance(getattr(_DEFAULT_CFG, n), bool)}
+_BOOL_KEYS = {n for n in _FIELDS if isinstance(getattr(_DEFAULT_CFG, n), bool)}
+_TEXT_KEYS = {n for n in _FIELDS if isinstance(getattr(_DEFAULT_CFG, n), str)}
 
 
-# ---------- Задания и результаты в памяти ----------
+# ---------- Work-задания и результаты в памяти ----------
 
 def _prune_jobs(now: float) -> None:
     """Вызывать под _JOBS_LOCK: убирает устаревшие задания и результаты."""
@@ -135,25 +143,25 @@ def _results_bytes_locked(owner: Optional[str] = None) -> int:
                if j.get("result") and (owner is None or j["owner"] == owner))
 
 
-# Загрузки в библиотеку по клиентам: owner -> [(время, байты), ...]. В памяти, сбрасывается при рестарте.
+# Загрузки в библиотеку по пользователям: ключ -> [(время, байты), ...]. В памяти, сбрасывается при рестарте.
 _UPLOADS: Dict[str, list] = {}
 _UPLOADS_LOCK = threading.Lock()
 
 
-def _upload_budget_error(owner: str, size: int) -> Optional[Tuple[str, int]]:
-    """Не даёт одному клиенту заливать библиотеку без предела. Учитывает успешную загрузку."""
+def _upload_budget_error(key: str, size: int) -> Optional[Tuple[str, int]]:
+    """Не даёт одному пользователю заливать библиотеку без предела. Учитывает успешную загрузку."""
     now = time.time()
     with _UPLOADS_LOCK:
-        recent = [(t, b) for t, b in _UPLOADS.get(owner, []) if now - t < UPLOAD_WINDOW_S]
-        _UPLOADS[owner] = recent
+        recent = [(t, b) for t, b in _UPLOADS.get(key, []) if now - t < UPLOAD_WINDOW_S]
+        _UPLOADS[key] = recent
         if len(recent) >= MAX_UPLOADS_PER_CLIENT or sum(b for _, b in recent) + size > MAX_UPLOAD_BYTES_PER_CLIENT:
-            return "Слишком много загрузок с вашего адреса, попробуйте позже", 429
+            return "Слишком много загрузок, попробуйте позже", 429
     return None
 
 
-def _record_upload(owner: str, size: int) -> None:
+def _record_upload(key: str, size: int) -> None:
     with _UPLOADS_LOCK:
-        _UPLOADS.setdefault(owner, []).append((time.time(), size))
+        _UPLOADS.setdefault(key, []).append((time.time(), size))
 
 
 def _reserve_job(job_id: str, owner: str) -> Optional[Tuple[str, int]]:
@@ -175,95 +183,7 @@ def cleanup_expired() -> None:
         _prune_jobs(time.time())
 
 
-# ---------- Библиотека на диске ----------
-
-def _ensure_library() -> None:
-    """Папка библиотеки должна быть настоящей папкой, а не symlink."""
-    os.makedirs(LIBRARY_DIR, mode=0o700, exist_ok=True)
-    if not stat.S_ISDIR(os.lstat(LIBRARY_DIR).st_mode):
-        raise RuntimeError("Папка библиотеки не является каталогом")
-
-
-def _library_name_ok(name: str) -> bool:
-    return (
-        0 < len(name) <= 160
-        and not name.startswith(".")
-        and name == os.path.basename(name)
-        and not any(ord(c) < 32 for c in name)
-        and name.lower().endswith(_LIB_EXTS)
-    )
-
-
-def _library_list() -> list:
-    _ensure_library()
-    files = []
-    with os.scandir(LIBRARY_DIR) as it:
-        for entry in it:
-            if not _library_name_ok(entry.name):
-                continue
-            try:
-                st = os.lstat(entry.path)
-            except OSError:
-                continue
-            if not stat.S_ISREG(st.st_mode):
-                continue  # симлинки и каталоги не показываем
-            files.append({"id": entry.name, "name": entry.name,
-                          "size": st.st_size, "modified": int(st.st_mtime)})
-    files.sort(key=lambda f: f["name"].lower())
-    return files
-
-
-def _library_read(name: str) -> Optional[bytes]:
-    """Читает файл библиотеки. None — нет такого файла; ValueError — слишком большой."""
-    if not _library_name_ok(name):
-        return None
-    path = os.path.join(LIBRARY_DIR, name)
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(st.st_mode):
-        return None
-    if st.st_size > MAX_UPLOAD_BYTES:
-        raise ValueError("Файл в библиотеке больше допустимого размера")
-    fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
-    with os.fdopen(fd, "rb") as f:
-        return f.read()
-
-
-def _library_write(raw_name: str, data: bytes) -> str:
-    """Сохраняет MIDI в библиотеку под уникальным именем. Возвращает имя файла."""
-    _ensure_library()
-    base = _safe_name(raw_name, "midi")
-    for i in range(1, 1000):
-        name = f"{base}.mid" if i == 1 else f"{base}-{i}.mid"
-        try:
-            # O_EXCL: существующий файл не перезаписываем; O_NOFOLLOW: не пишем через symlink
-            fd = os.open(os.path.join(LIBRARY_DIR, name),
-                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o644)
-        except FileExistsError:
-            continue
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        return name
-    raise ValueError("Слишком много файлов с таким именем")
-
-
-def _library_quota_error(new_bytes: int):
-    files = _library_list()
-    used = sum(f["size"] for f in files)
-    if len(files) >= MAX_LIBRARY_FILES or used + new_bytes > MAX_LIBRARY_BYTES:
-        return "Библиотека заполнена. Удалите ненужные файлы в папке на сервере.", 507
-    return None
-
-
-def _safe_name(raw: str, fallback: str = "melody") -> str:
-    base = os.path.splitext(os.path.basename(raw or ""))[0]
-    cleaned = "".join(c if c.isalnum() or c in "-_" else "_" for c in base)
-    return cleaned[:80] or fallback
-
-
-# ---------- Клиенты ----------
+# ---------- Клиенты и пользователи ----------
 
 def _normalize_ip(raw: str) -> str:
     """Приводит адрес к ключу клиента: IPv4-mapped -> IPv4, IPv6 -> /64."""
@@ -279,13 +199,66 @@ def _normalize_ip(raw: str) -> str:
     return str(ip)
 
 
-def _client_key() -> str:
-    """Хеш клиента. За Caddy берём X-Real-IP, но только от локального прокси."""
+def _client_ip() -> str:
+    """Адрес клиента. За Caddy берём X-Real-IP, но только от локального прокси."""
     ip = request.remote_addr or ""
     if ip in ("127.0.0.1", "::1"):
         ip = request.headers.get("X-Real-IP", ip)
-    key = _normalize_ip(ip)
+    return ip
+
+
+def _client_key() -> str:
+    """Хеш клиента для заданий и слотов (без привязки к логину)."""
+    key = _normalize_ip(_client_ip())
     return hmac.new(_OWNER_KEY, key.encode(), hashlib.sha256).hexdigest()[:24]
+
+
+def current_user() -> Optional[Dict[str, Any]]:
+    """Вошедший пользователь или None. Истёкшую сессию обновляем по refresh-cookie."""
+    if "user" in g:
+        return g.user
+    g.user = None
+    if db.db_url() is None:
+        return None
+    session = request.cookies.get(auth.COOKIE_SESSION, "")
+    refresh = request.cookies.get(auth.COOKIE_REFRESH, "")
+    if not session and not refresh:
+        return None
+    ua = request.headers.get("User-Agent", "")
+    try:
+        with db.connect() as conn:
+            user = auth.user_by_session(conn, session) if session else None
+            if user is None and refresh:
+                rotated = auth.rotate_refresh(conn, refresh, ua, _client_ip())
+                if rotated is not None:
+                    user, new_session, new_refresh = rotated
+                    g.new_tokens = (new_session, new_refresh)
+    except Exception:  # noqa: BLE001 - база недоступна: работаем как для анонима
+        log.exception("Ошибка проверки сессии")
+        user = None
+    g.user = user
+    return user
+
+
+def _require_user():
+    """(пользователь, None) или (None, ответ 401)."""
+    user = current_user()
+    if user is None:
+        return None, (jsonify(error="Войдите через SkyKraft, чтобы пользоваться этим"), 401)
+    return user, None
+
+
+def _set_session_cookies(resp: Response, session: str, refresh: str) -> None:
+    resp.set_cookie(auth.COOKIE_SESSION, session, max_age=auth.SESSION_TTL_S, httponly=True,
+                    samesite="Lax", secure=COOKIE_SECURE, path="/")
+    resp.set_cookie(auth.COOKIE_REFRESH, refresh, max_age=auth.REFRESH_TTL_S, httponly=True,
+                    samesite="Lax", secure=COOKIE_SECURE, path="/")
+
+
+def _clear_auth_cookies(resp: Response) -> None:
+    resp.delete_cookie(auth.COOKIE_SESSION, path="/")
+    resp.delete_cookie(auth.COOKIE_REFRESH, path="/")
+    resp.delete_cookie(auth.COOKIE_STATE, path=auth.COOKIE_PATH_STATE)
 
 
 # ---------- Параметры ----------
@@ -329,12 +302,45 @@ def config_from_form(raw: Optional[str]) -> Config:
     return cfg
 
 
+def clean_settings(raw: Any) -> Dict[str, Any]:
+    """Проверяет типы настроек для сохранения. Диапазоны проверяются при конвертации."""
+    if not isinstance(raw, dict):
+        raise ValueError("Настройки должны быть объектом JSON")
+    out: Dict[str, Any] = {}
+    for name, value in raw.items():
+        if name in _NUMERIC_KEYS:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise ValueError(f"Параметр {name} должен быть конечным числом")
+            out[name] = float(value)
+        elif name in _BOOL_KEYS:
+            if not isinstance(value, bool):
+                raise ValueError(f"Параметр {name} должен быть true или false")
+            out[name] = value
+        elif name in _TEXT_KEYS:
+            if not isinstance(value, str) or len(value) > MAX_CUSTOM_GCODE_CHARS:
+                raise ValueError(f"Поле {name} слишком длинное или не текст")
+            if not _CUSTOM_GCODE_RE.match(value):
+                raise ValueError(f"Поле {name}: только латиница, цифры и знаки ASCII")
+            out[name] = value
+        else:
+            raise ValueError(f"Неизвестный параметр: {name}")
+    return out
+
+
 # ---------- Страницы и служебное ----------
 
 @app.before_request
 def _before():
     if request.path.startswith("/api/"):
         cleanup_expired()
+
+
+@app.after_request
+def _apply_cookies(resp: Response) -> Response:
+    tokens = g.get("new_tokens")
+    if tokens:
+        _set_session_cookies(resp, *tokens)
+    return resp
 
 
 @app.errorhandler(RequestEntityTooLarge)
@@ -362,28 +368,155 @@ def defaults():
     return jsonify(dataclasses.asdict(Config()))
 
 
+# ---------- Вход через OAuthSky ----------
+
+@app.get("/api/auth/config")
+def auth_config():
+    return jsonify(enabled=auth.oauth_config() is not None and db.db_url() is not None)
+
+
+@app.get("/api/auth/oauthsky/start")
+def oauthsky_start():
+    cfg = auth.oauth_config()
+    if cfg is None:
+        return jsonify(error="Вход через SkyKraft не настроен"), 503
+    return_to = auth.safe_return_to(request.args.get("return_to"))
+    state = auth.new_token()
+    resp = redirect(auth.authorize_url(cfg, state), code=302)
+    # State и адрес возврата в одной HTTP-only cookie, живёт STATE_TTL_S
+    resp.set_cookie(auth.COOKIE_STATE, json.dumps({"s": state, "rt": return_to}),
+                    max_age=auth.STATE_TTL_S, httponly=True, samesite="Lax",
+                    secure=COOKIE_SECURE, path=auth.COOKIE_PATH_STATE)
+    return resp
+
+
+def _login_failed(code: str):
+    """Возврат на главную с кодом ошибки; cookie входа сбрасываем."""
+    resp = redirect(f"/?oauthsky_error={code}", code=302)
+    resp.delete_cookie(auth.COOKIE_STATE, path=auth.COOKIE_PATH_STATE)
+    return resp
+
+
+@app.get("/api/auth/oauthsky/callback")
+def oauthsky_callback():
+    cfg = auth.oauth_config()
+    if cfg is None or db.db_url() is None:
+        return _login_failed("disabled")
+    if request.args.get("error"):
+        return _login_failed("denied")
+    try:
+        saved = json.loads(request.cookies.get(auth.COOKIE_STATE, "") or "{}")
+    except ValueError:
+        return _login_failed("invalid_state")
+    # Сравниваем state из cookie и из запроса: иначе code можно подсунуть чужой
+    if not isinstance(saved, dict) or not hmac.compare_digest(str(saved.get("s", "")), request.args.get("state", "")):
+        return _login_failed("invalid_state")
+    code = request.args.get("code", "")
+    if not code:
+        return _login_failed("no_code")
+    try:
+        oauth_user = auth.exchange_code(cfg, code)
+    except auth.AuthError as exc:
+        log.warning("Обмен кода OAuthSky не удался: %s", exc)
+        return _login_failed("exchange_failed")
+    try:
+        with db.connect() as conn:
+            user = auth.upsert_user(conn, oauth_user)
+            session, refresh = auth.issue_session(conn, user["id"], request.headers.get("User-Agent", ""), _client_ip())
+    except Exception:  # noqa: BLE001
+        log.exception("Не удалось сохранить вход")
+        return _login_failed("server_error")
+    return_to = auth.safe_return_to(saved.get("rt"))
+    sep = "&" if "?" in return_to else "?"
+    resp = redirect(f"{return_to}{sep}oauthsky=1", code=302)
+    _set_session_cookies(resp, session, refresh)
+    resp.delete_cookie(auth.COOKIE_STATE, path=auth.COOKIE_PATH_STATE)
+    return resp
+
+
+@app.get("/api/auth/me")
+def auth_me():
+    user, err = _require_user()
+    if err:
+        return err
+    return jsonify(login=user["login"], role=user["role"], is_admin=user["is_admin"])
+
+
+@app.post("/api/auth/logout")
+def auth_logout():
+    for name in (auth.COOKIE_SESSION, auth.COOKIE_REFRESH):
+        token = request.cookies.get(name, "")
+        if token and db.db_url():
+            with db.connect() as conn:
+                auth.revoke(conn, token)
+    resp = jsonify(ok=True)
+    _clear_auth_cookies(resp)
+    return resp
+
+
+# ---------- Настройки пользователя ----------
+
+@app.get("/api/settings")
+def settings_get():
+    user, err = _require_user()
+    if err:
+        return err
+    with db.connect() as conn:
+        row = conn.execute("SELECT data FROM user_settings WHERE user_id = %s", (user["id"],)).fetchone()
+    return jsonify(data=row["data"] if row else {})
+
+
+@app.put("/api/settings")
+def settings_put():
+    user, err = _require_user()
+    if err:
+        return err
+    try:
+        data = clean_settings(request.get_json(silent=True))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    with db.connect() as conn:
+        # Частичное обновление: новые поля добавляем к сохранённым, остальные не трогаем
+        conn.execute(
+            """
+            INSERT INTO user_settings (user_id, data) VALUES (%s, %s)
+            ON CONFLICT (user_id) DO UPDATE
+                SET data = user_settings.data || EXCLUDED.data, updated_at = now()
+            """,
+            (user["id"], Jsonb(data)),
+        )
+    return jsonify(ok=True)
+
+
 # ---------- Библиотека MIDI ----------
 
 @app.get("/api/library")
 def library_list():
-    return jsonify(files=_library_list())
+    user, err = _require_user()
+    if err:
+        return err
+    return jsonify(files=library.list_for(user["id"], user["is_admin"]))
 
 
 @app.post("/api/library")
 def library_upload():
+    user, err = _require_user()
+    if err:
+        return err
     upload = request.files.get("midi")
     if upload is None or not upload.filename:
         return jsonify(error="Выберите MIDI-файл"), 400
     data = upload.read()
     if not data.startswith(b"MThd"):
         return jsonify(error="Файл не похож на MIDI"), 400
-    quota = _library_quota_error(len(data))
+    budget_key = f"user:{user['id']}"
+    budget = _upload_budget_error(budget_key, len(data))
+    if budget:
+        return jsonify(error=budget[0]), budget[1]
+    quota = library.quota_error(len(data))
     if quota:
         return jsonify(error=quota[0]), quota[1]
     owner = _client_key()
-    budget = _upload_budget_error(owner, len(data))
-    if budget:
-        return jsonify(error=budget[0]), budget[1]
     try:
         with _work_slot(owner):
             try:  # полная проверка до записи: мусор в библиотеку не пишем
@@ -395,11 +528,24 @@ def library_upload():
     except _Busy as busy:
         return jsonify(error=busy.msg), busy.code
     try:
-        name = _library_write(upload.filename, data)
+        name = library.write_upload(user["id"], upload.filename, data)
     except ValueError as exc:
         return jsonify(error=str(exc)), 409
-    _record_upload(owner, len(data))
-    return jsonify(id=name, name=name, size=len(data)), 201
+    _record_upload(budget_key, len(data))
+    return jsonify(id=f"mine/{name}", name=name, scope=library.MINE, size=len(data)), 201
+
+
+@app.delete("/api/library")
+def library_delete():
+    user, err = _require_user()
+    if err:
+        return err
+    result = library.delete_item(request.args.get("id", ""), user["id"], user["is_admin"])
+    if result == "forbidden":
+        return jsonify(error="Общие файлы может удалить только администратор"), 403
+    if result == "missing":
+        return jsonify(error="Файл не найден"), 404
+    return jsonify(ok=True)
 
 
 # ---------- Конвертация и скачивание ----------
@@ -419,22 +565,27 @@ def _stats_dict(stats: Stats) -> Dict[str, Any]:
 def convert():
     """Запускает конвертацию в фоне и сразу отвечает job_id (202).
 
-    Файл берётся из библиотеки (поле library = имя файла) или присылается в
-    поле midi прямо в запросе. В обоих случаях на диск он не пишется.
+    Файл берётся из библиотеки (поле library = "shared/имя" или "mine/имя",
+    только для вошедших) или присылается в поле midi. На диск он не пишется.
     """
     owner = _client_key()
+    lib_id = request.form.get("library")
+    user = None
+    if lib_id:
+        user, err = _require_user()
+        if err:
+            return err
     try:
         _acquire_work(owner)
     except _Busy as busy:
         return jsonify(error=busy.msg), busy.code
     try:
         cfg = config_from_form(request.form.get("config"))
-        lib_name = request.form.get("library")
-        if lib_name:
-            data = _library_read(lib_name)
-            if data is None:
+        if lib_id:
+            found = library.read_item(lib_id, user["id"])
+            if found is None:
                 raise ValueError("Файл не найден в библиотеке. Обновите список.")
-            midi_name = lib_name
+            data, midi_name = found
         else:
             upload = request.files.get("midi")
             if upload is None or not upload.filename:
@@ -479,7 +630,7 @@ def _run_job(job_id: str, owner: str, data: bytes, midi_name: str, cfg: Config) 
         if len(payload) > MAX_GCODE_BYTES:
             outcome = ("error", "Мелодия слишком длинная для конвертации")
         else:
-            outcome = ("done", {"name": _safe_name(midi_name) + ".gcode",
+            outcome = ("done", {"name": library.safe_name(midi_name) + ".gcode",
                                 "stats": _stats_dict(stats), "payload": payload})
     except ValueError as exc:
         outcome = ("error", str(exc))
