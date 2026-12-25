@@ -27,7 +27,7 @@
     ["skip_drums", "Пропускать ударные (канал 10)"],
   ];
 
-  const MAX_UPLOAD = 2 * 1024 * 1024;
+  const MAX_UPLOAD = 256 * 1024;
 
   const $ = (sel) => document.querySelector(sel);
   const form = $("#form");

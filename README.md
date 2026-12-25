@@ -52,7 +52,7 @@ python web_app.py          # http://127.0.0.1:8000
 Деплой на сервер (как остальные сервисы: systemd + Caddy):
 
 - `deploy/skymidi.service` → `/etc/systemd/system/skymidi.service` (waitress на `127.0.0.1:8101`)
-- `deploy/caddy/midi.conf` → `/etc/caddy/sites/midi.conf` (HTTPS, лимит тела 2 МБ)
+- `deploy/caddy/midi.conf` → `/etc/caddy/sites/midi.conf` (HTTPS, лимит тела 256 КБ)
 
 ```
 sudo cp deploy/skymidi.service /etc/systemd/system/

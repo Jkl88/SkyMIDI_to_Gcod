@@ -22,7 +22,7 @@ from midi2gcode import Config, convert_bytes
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
 # Лимит загрузки MIDI, байт. Типичный MIDI весит десятки КБ.
-MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", 2 * 1024 * 1024))
+MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", 256 * 1024))
 
 app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES

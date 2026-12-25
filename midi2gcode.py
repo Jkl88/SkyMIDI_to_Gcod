@@ -29,6 +29,8 @@ Point = Tuple[float, float, float, float]  # (время с, x, y, z)
 MAX_EVENTS = 200_000       # событий note_on/note_off
 MAX_DURATION_S = 30 * 60   # длительность мелодии, с
 MAX_POINTS = 1_000_000     # точек траектории (строк G-code)
+MAX_MESSAGES = 100_000     # MIDI-сообщений во всех дорожках
+MAX_POLYPHONY = 16         # одновременно звучащих разных нот (голосов)
 
 
 @dataclass
@@ -296,6 +298,9 @@ def read_events(source, cfg: Config) -> Tuple[List[tuple], int]:
     events: List[tuple] = []
     t = 0.0
     mid = source if isinstance(source, mido.MidiFile) else mido.MidiFile(source)
+    total = sum(len(track) for track in mid.tracks)
+    if total > MAX_MESSAGES:
+        raise ValueError(f"Слишком много MIDI-сообщений (максимум {MAX_MESSAGES})")
     for msg in mid:
         t += msg.time  # время в секундах, mido учитывает темп
         if cfg.skip_drums and getattr(msg, "channel", None) == 9:
@@ -320,7 +325,11 @@ def simulate(events: List[tuple], cfg: Config) -> List[Point]:
         motion.advance(t)
         flip = False
         if kind == "on":
-            active.append((note, ch))
+            # Повторный note_on той же ноты не добавляет голос
+            if (note, ch) not in active:
+                active.append((note, ch))
+                if len(active) > MAX_POLYPHONY:
+                    raise ValueError(f"Слишком много одновременных нот (максимум {MAX_POLYPHONY})")
             # Каждая новая нота разворачивает движение; аккорд в один момент - один разворот
             if last_on != t:
                 flip = True

@@ -24,6 +24,18 @@ def midi_bytes(notes):
 
 
 class LimitTests(unittest.TestCase):
+    def test_polyphony_cap_rejects_flood_of_notes(self):
+        # 17 одновременных разных нот — выше MAX_POLYPHONY
+        notes = [(0.0, 5.0, 40 + i, 0) for i in range(17)]
+        with self.assertRaises(ValueError):
+            convert_bytes(midi_bytes(notes))
+
+    def test_repeated_note_on_does_not_add_voice(self):
+        # повторные note_on одной ноты не должны раздувать полифонию
+        notes = [(i * 0.01, i * 0.01 + 0.005, 60, 0) for i in range(200)]
+        text, stats = convert_bytes(midi_bytes(notes))
+        self.assertGreater(stats.moves, 0)
+
     def test_too_long_melody_rejected(self):
         # одна нота почти на час: за пределом MAX_DURATION_S
         with self.assertRaises(ValueError):

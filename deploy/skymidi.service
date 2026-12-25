@@ -10,7 +10,7 @@ User=hi
 Group=sky
 WorkingDirectory=/mnt/home/SkyMIDI_to_Gcode
 Environment=PYTHONUNBUFFERED=1
-Environment=MAX_UPLOAD_BYTES=2097152
+Environment=MAX_UPLOAD_BYTES=262144
 ExecStart=/usr/bin/python3 -m waitress --listen=127.0.0.1:8101 --threads=4 web_app:app
 Restart=on-failure
 RestartSec=3
