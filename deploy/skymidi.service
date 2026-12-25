@@ -1,0 +1,21 @@
+# /etc/systemd/system/skymidi.service
+# MIDI -> G-code web (midi.skykraft.su). Слушает только localhost, наружу — через Caddy.
+[Unit]
+Description=SkyMIDI web - MIDI to G-code (midi.skykraft.su)
+After=network.target
+
+[Service]
+Type=simple
+User=hi
+Group=sky
+WorkingDirectory=/mnt/home/SkyMIDI_to_Gcode
+Environment=PYTHONUNBUFFERED=1
+Environment=MAX_UPLOAD_BYTES=2097152
+ExecStart=/usr/bin/python3 -m waitress --listen=127.0.0.1:8101 --threads=4 web_app:app
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

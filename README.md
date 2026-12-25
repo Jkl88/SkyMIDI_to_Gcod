@@ -49,14 +49,17 @@ pip install -r requirements-web.txt
 python web_app.py          # http://127.0.0.1:8000
 ```
 
-Продакшн (Docker):
+Деплой на сервер (как остальные сервисы: systemd + Caddy):
+
+- `deploy/skymidi.service` → `/etc/systemd/system/skymidi.service` (waitress на `127.0.0.1:8101`)
+- `deploy/caddy/midi.conf` → `/etc/caddy/sites/midi.conf` (HTTPS, лимит тела 2 МБ)
 
 ```
-docker build -t skymidi-web .
-docker run -d -p 127.0.0.1:8000:8000 --restart unless-stopped skymidi-web
+sudo cp deploy/skymidi.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now skymidi
+sudo cp deploy/caddy/midi.conf /etc/caddy/sites/
+sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
 ```
-
-Или через `deploy/docker-compose.yml`. Перед сервером на `midi.skykraft.su` — `deploy/midi.skykraft.su.conf` (Nginx, HTTPS, лимит загрузки 2 МБ).
 
 API: `POST /api/convert` (multipart: `midi` — файл, `config` — JSON с параметрами из `Config`). Ответ — `text/plain` с G-code и заголовками `X-Notes`, `X-Lines`, `X-Moves`, `X-Duration`, `X-Low-Max`, `X-Mid-Max`. Ошибки — JSON `{"error": "..."}` с кодом 400/413/500.
 

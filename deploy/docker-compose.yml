@@ -1,9 +1,0 @@
-services:
-  midi:
-    build: ..
-    image: skymidi-web:latest
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:8000:8000"
-    environment:
-      - MAX_UPLOAD_BYTES=2097152
