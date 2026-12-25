@@ -48,6 +48,12 @@ MAX_LIBRARY_BYTES = int(os.environ.get("SKYMIDI_LIBRARY_MAX_BYTES", 200 * 1024 *
 RESULT_TTL_S = int(os.environ.get("SKYMIDI_TTL_S", 30 * 60))
 # Общий предел памяти под готовый G-code
 MAX_RESULTS_BYTES = int(os.environ.get("SKYMIDI_MAX_RESULTS_BYTES", 64 * 1024 * 1024))
+# Память готовых результатов на одного клиента: один клиент не занимает всё
+MAX_RESULTS_PER_CLIENT_BYTES = int(os.environ.get("SKYMIDI_MAX_RESULTS_PER_CLIENT_BYTES", 16 * 1024 * 1024))
+# Загрузки в библиотеку на одного клиента за окно UPLOAD_WINDOW_S
+UPLOAD_WINDOW_S = 3600
+MAX_UPLOADS_PER_CLIENT = int(os.environ.get("SKYMIDI_MAX_UPLOADS_PER_CLIENT", 30))
+MAX_UPLOAD_BYTES_PER_CLIENT = int(os.environ.get("SKYMIDI_MAX_UPLOAD_BYTES_PER_CLIENT", 4 * 1024 * 1024))
 # Один G-code больше этого не сохраняем (защита от огромных мелодий)
 MAX_GCODE_BYTES = int(os.environ.get("SKYMIDI_MAX_GCODE_BYTES", 8 * 1024 * 1024))
 # Сколько конвертаций одновременно держат память (G-code строится целиком)
@@ -123,9 +129,31 @@ def _prune_jobs(now: float) -> None:
             del _JOBS[job_id]
 
 
-def _results_bytes_locked() -> int:
-    """Вызывать под _JOBS_LOCK: сколько памяти занимают готовые G-code."""
-    return sum(len(j["result"]["payload"]) for j in _JOBS.values() if j.get("result"))
+def _results_bytes_locked(owner: Optional[str] = None) -> int:
+    """Вызывать под _JOBS_LOCK: память готовых G-code (всего или одного клиента)."""
+    return sum(len(j["result"]["payload"]) for j in _JOBS.values()
+               if j.get("result") and (owner is None or j["owner"] == owner))
+
+
+# Загрузки в библиотеку по клиентам: owner -> [(время, байты), ...]. В памяти, сбрасывается при рестарте.
+_UPLOADS: Dict[str, list] = {}
+_UPLOADS_LOCK = threading.Lock()
+
+
+def _upload_budget_error(owner: str, size: int) -> Optional[Tuple[str, int]]:
+    """Не даёт одному клиенту заливать библиотеку без предела. Учитывает успешную загрузку."""
+    now = time.time()
+    with _UPLOADS_LOCK:
+        recent = [(t, b) for t, b in _UPLOADS.get(owner, []) if now - t < UPLOAD_WINDOW_S]
+        _UPLOADS[owner] = recent
+        if len(recent) >= MAX_UPLOADS_PER_CLIENT or sum(b for _, b in recent) + size > MAX_UPLOAD_BYTES_PER_CLIENT:
+            return "Слишком много загрузок с вашего адреса, попробуйте позже", 429
+    return None
+
+
+def _record_upload(owner: str, size: int) -> None:
+    with _UPLOADS_LOCK:
+        _UPLOADS.setdefault(owner, []).append((time.time(), size))
 
 
 def _reserve_job(job_id: str, owner: str) -> Optional[Tuple[str, int]]:
@@ -353,6 +381,9 @@ def library_upload():
     if quota:
         return jsonify(error=quota[0]), quota[1]
     owner = _client_key()
+    budget = _upload_budget_error(owner, len(data))
+    if budget:
+        return jsonify(error=budget[0]), budget[1]
     try:
         with _work_slot(owner):
             try:  # полная проверка до записи: мусор в библиотеку не пишем
@@ -367,6 +398,7 @@ def library_upload():
         name = _library_write(upload.filename, data)
     except ValueError as exc:
         return jsonify(error=str(exc)), 409
+    _record_upload(owner, len(data))
     return jsonify(id=name, name=name, size=len(data)), 201
 
 
@@ -461,7 +493,10 @@ def _run_job(job_id: str, owner: str, data: bytes, midi_name: str, cfg: Config) 
         if job is None:
             return
         if outcome[0] == "done":
-            if _results_bytes_locked() + len(outcome[1]["payload"]) > MAX_RESULTS_BYTES:
+            size = len(outcome[1]["payload"])
+            if _results_bytes_locked(owner) + size > MAX_RESULTS_PER_CLIENT_BYTES:
+                job.update(status="error", error="Слишком много готовых файлов от вас. Скачайте их или подождите")
+            elif _results_bytes_locked() + size > MAX_RESULTS_BYTES:
                 job.update(status="error", error="Сервер занят готовыми файлами, попробуйте позже")
             else:
                 job.update(status="done", progress=1.0, result=outcome[1])

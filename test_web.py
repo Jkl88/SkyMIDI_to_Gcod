@@ -99,6 +99,7 @@ class WebApiTests(unittest.TestCase):
         self._old_dir = web_app.LIBRARY_DIR
         web_app.LIBRARY_DIR = self.tmp
         web_app._JOBS.clear()
+        web_app._UPLOADS.clear()
         self.client = web_app.app.test_client()
 
     def tearDown(self):
@@ -201,6 +202,18 @@ class WebApiTests(unittest.TestCase):
             self.assertEqual(f.read(), "keep")
         self.assertIn("a-2.mid", self.library_names())
 
+    def test_upload_budget_per_client(self):
+        old = web_app.MAX_UPLOADS_PER_CLIENT
+        web_app.MAX_UPLOADS_PER_CLIENT = 2
+        try:
+            self.assertEqual(self.upload_library(filename="a.mid").status_code, 201)
+            self.assertEqual(self.upload_library(filename="b.mid").status_code, 201)
+            self.assertEqual(self.upload_library(filename="c.mid").status_code, 429)
+            other = self.upload_library(filename="d.mid", headers={"X-Real-IP": "203.0.113.7"})
+            self.assertEqual(other.status_code, 201)
+        finally:
+            web_app.MAX_UPLOADS_PER_CLIENT = old
+
     def test_upload_rejects_non_midi(self):
         self.assertEqual(self.upload_library(data=b"just text").status_code, 400)
 
@@ -299,6 +312,16 @@ class WebApiTests(unittest.TestCase):
         job_id = self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)])).get_json()["job_id"]
         web_app._JOBS[job_id]["created"] -= web_app.RESULT_TTL_S + 5
         self.assertEqual(self.client.get(f"/api/jobs/{job_id}").status_code, 404)
+
+    def test_results_memory_cap_per_client(self):
+        old = web_app.MAX_RESULTS_PER_CLIENT_BYTES
+        web_app.MAX_RESULTS_PER_CLIENT_BYTES = 10
+        try:
+            r = self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)]))
+            self.assertEqual(r.status_code, 400)
+            self.assertIn("от вас", r.get_json()["error"])
+        finally:
+            web_app.MAX_RESULTS_PER_CLIENT_BYTES = old
 
     def test_results_memory_budget(self):
         old = web_app.MAX_RESULTS_BYTES
