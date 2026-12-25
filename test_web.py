@@ -454,6 +454,19 @@ class AuthFlowTests(_DbBase):
         self.assertEqual(a.get("/api/auth/me").status_code, 200)
         self.assertEqual(b.get("/api/auth/me").status_code, 200)
 
+    def test_old_sessions_are_capped_at_refresh_time(self):
+        """Строки, выданные до нового лимита, и админы с 30-дневным сроком не продлеваются дольше лимита."""
+        c = self.login(15, "boss", role="admin")
+        with db.connect() as conn:
+            conn.execute("UPDATE sessions SET expires_at = now() - interval '1 minute', "
+                         "created_at = now() - interval '2 days'")
+        self.assertEqual(c.get("/api/auth/me").status_code, 401)
+        d = self.login(16, "plain")
+        with db.connect() as conn:
+            conn.execute("UPDATE sessions SET expires_at = now() - interval '1 minute', "
+                         "created_at = now() - interval '8 days' WHERE user_id = (SELECT id FROM users WHERE login = 'plain')")
+        self.assertEqual(d.get("/api/auth/me").status_code, 401)
+
     def test_admin_refresh_lifetime_is_capped(self):
         self.login(14, "boss", role="admin")
         with db.connect() as conn:

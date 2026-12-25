@@ -169,9 +169,10 @@ def rotate_refresh(conn, refresh: str, user_agent: str, ip: str) -> Optional[Tup
         """
         SELECT s.id, u.id AS uid, u.login, u.role FROM sessions s JOIN users u ON u.id = s.user_id
         WHERE s.refresh_hash = %s AND NOT s.revoked AND s.refresh_expires_at > now()
+          AND s.created_at + make_interval(secs => CASE WHEN u.role = 'admin' THEN %s ELSE %s END) > now()
         FOR UPDATE OF s
         """,
-        (_hash(refresh),),
+        (_hash(refresh), ADMIN_REFRESH_TTL_S, REFRESH_TTL_S),
     ).fetchone()
     if row is None:
         return None
