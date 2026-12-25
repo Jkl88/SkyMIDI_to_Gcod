@@ -409,7 +409,10 @@ def oauthsky_callback():
     except ValueError:
         return _login_failed("invalid_state")
     # Сравниваем state из cookie и из запроса: иначе code можно подсунуть чужой
-    if not isinstance(saved, dict) or not hmac.compare_digest(str(saved.get("s", "")), request.args.get("state", "")):
+    expected = saved.get("s") if isinstance(saved, dict) else None
+    received = request.args.get("state", "")
+    if (not isinstance(expected, str) or not expected or not received
+            or not hmac.compare_digest(expected.encode("utf-8"), received.encode("utf-8"))):
         return _login_failed("invalid_state")
     code = request.args.get("code", "")
     if not code:

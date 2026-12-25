@@ -404,6 +404,10 @@ class AuthFlowTests(_DbBase):
         r = web_app.app.test_client().get("/api/auth/oauthsky/callback?code=abc&state=x")
         self.assertIn("oauthsky_error=invalid_state", r.headers["Location"])
 
+    def test_callback_without_state_or_cookie_is_rejected(self):
+        r = web_app.app.test_client().get("/api/auth/oauthsky/callback?code=abc")
+        self.assertIn("oauthsky_error=invalid_state", r.headers["Location"])
+
     def test_exchange_failure_is_reported(self):
         c = web_app.app.test_client()
         start = c.get("/api/auth/oauthsky/start?return_to=/")
