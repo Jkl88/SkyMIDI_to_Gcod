@@ -169,9 +169,51 @@
     message("Сессия истекла. Войдите снова, чтобы работать с библиотекой и сохранять настройки", "error");
   }
 
+  // ---------- Подтверждение входа по QR ----------
+  // Токен подписан сервером; здесь только показываем логин из содержимого (проверка — на сервере при нажатии)
+  function showQrConfirm(token) {
+    let login = "";
+    try {
+      const body = token.split(".")[0].replace(/-/g, "+").replace(/_/g, "/");
+      login = JSON.parse(atob(body.padEnd(body.length + (4 - (body.length % 4)) % 4, "=")))["login"] || "";
+    } catch (_) { /* покажем без логина */ }
+    $("#qrConfirmText").textContent = login
+      ? `Вход по QR-коду как «${login}». Если это не вы, нажмите «Отмена».`
+      : "Вход по QR-коду. Если это не вы, нажмите «Отмена».";
+    $("#qrConfirmError").hidden = true;
+    $("#qrConfirm").hidden = false;
+    $("#qrConfirmYes").onclick = async () => {
+      $("#qrConfirmYes").disabled = true;
+      try {
+        const resp = await fetch("/api/auth/qr/confirm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data.error || `Ошибка сервера (${resp.status})`);
+        location.replace((data.return_to || "/") + (String(data.return_to || "/").includes("?") ? "&" : "?") + "oauthsky=1");
+      } catch (err) {
+        $("#qrConfirmError").textContent = err.message;
+        $("#qrConfirmError").hidden = false;
+        $("#qrConfirmYes").disabled = false;
+      }
+    };
+    $("#qrConfirmNo").onclick = () => {
+      $("#qrConfirm").hidden = true;
+      message("Вход по QR отменён");
+    };
+  }
+
   // Возврат со входа: ?oauthsky=1 или ?oauthsky_error=...
   function handleLoginReturn() {
     const params = new URLSearchParams(location.search);
+    if (params.has("qr_confirm")) {
+      const token = params.get("qr_confirm");
+      history.replaceState(null, "", "/");
+      if (token) showQrConfirm(token);
+      return;
+    }
     if (params.has("oauthsky") || params.has("oauthsky_error")) {
       const code = params.get("oauthsky_error");
       if (code) message(LOGIN_ERRORS[code] || "Не удалось войти", "error");
@@ -277,7 +319,8 @@
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(data.error || `Ошибка сервера (${resp.status})`);
       qrLinkId = data.id;
-      qrExpires = Date.parse(data.expires_at) || Date.now() + (data.ttl_seconds || 30) * 1000;
+      // Отсчитываем по ttl от момента ответа: не зависим ни от часового пояса, ни от часов устройства
+      qrExpires = Date.now() + (Number(data.ttl_seconds) || 30) * 1000;
       $("#accQrImg").src = data.qr_image_data_url;
       $("#accQrPanel").hidden = false;
       btn.textContent = "Новый QR";

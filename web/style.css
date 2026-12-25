@@ -353,3 +353,10 @@ textarea.invalid { border-color: var(--red); }
 .acc-qr img { background: #fff; border-radius: 14px; padding: 10px; max-width: 100%; height: auto; }
 .acc-portal-line { margin-top: 14px; }
 .acc-portal-line a { color: #9cc9ff; }
+
+/* Подтверждение входа по QR */
+.qr-confirm { position: fixed; inset: 0; background: rgba(3, 6, 18, .72); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
+.qr-confirm[hidden] { display: none; }
+.qr-confirm-card { background: #0c1534; border: 1px solid var(--line); border-radius: 18px; padding: 24px; max-width: 380px; width: 100%; }
+.qr-confirm-card h2 { margin: 0 0 8px; font-size: 20px; }
+.qr-confirm-actions { display: flex; gap: 12px; margin-top: 16px; align-items: center; }

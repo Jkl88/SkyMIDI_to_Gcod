@@ -17,9 +17,10 @@ import hmac
 import json
 import os
 import secrets
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import requests
 
@@ -61,6 +62,8 @@ def oauth_config() -> Optional[Dict[str, str]]:
         "redirect_uri": redirect,
         # Служебный секрет нужен только для QR-входа в кабинете; без него кабинет работает без QR
         "service_secret": (env.get("SKYMIDI_OAUTHSKY_SERVICE_SECRET") or "").strip(),
+        # Для service API адрес обязателен явно: без фолбэка на публичный URL
+        "service_url": (env.get("SKYMIDI_OAUTHSKY_INTERNAL_URL") or "").rstrip("/"),
     }
 
 
@@ -105,7 +108,8 @@ def exchange_code(cfg: Dict[str, str], code: str) -> Dict[str, Any]:
         "redirect_uri": cfg["redirect_uri"],
     }
     try:
-        resp = requests.post(f"{cfg['internal_url']}/api/auth/token", json=payload, timeout=HTTP_TIMEOUT_S)
+        resp = requests.post(f"{cfg['internal_url']}/api/auth/token", json=payload, timeout=HTTP_TIMEOUT_S,
+                             allow_redirects=False)
     except requests.RequestException as exc:
         raise AuthError(f"нет связи с OAuthSky: {exc.__class__.__name__}") from exc
     if resp.status_code != 200:
@@ -244,41 +248,78 @@ def revoke_other_sessions(conn, user_id: int, keep_hash: str) -> int:
 
 # ---------- QR-вход (выдаёт OAuthSky по service API) ----------
 
-QR_STATE_TTL_S = 600
+# State для QR живёт дольше QR не нужно: QR сканируют в пределах 30 секунд (срок задаёт OAuthSky)
+QR_STATE_TTL_S = 60
+CONFIRM_TTL_S = 120
+
+_USED_LOCK = threading.Lock()
+_USED_NONCES: Dict[str, int] = {}
 
 
-def _qr_key(cfg: Dict[str, str]) -> bytes:
-    """Ключ подписи state для QR, производный от секрета клиента: отдельный от cookie-состояний."""
-    return hmac.new(cfg["client_secret"].encode("utf-8"), b"skymidi-qr-state", hashlib.sha256).digest()
-
-
-def make_qr_state(cfg: Dict[str, str], return_to: str = "/") -> str:
-    """State для QR. Его создаёт только наш сервер для вошедшего пользователя.
-
-    На устройстве B, куда сканируют QR, cookie нет, поэтому state подписан: проверяем подпись и срок.
-    """
-    payload = {"n": secrets.token_hex(8), "exp": int(time.time()) + QR_STATE_TTL_S,
-               "rt": return_to[:512], "qr": True}
+def _sign(cfg: Dict[str, str], purpose: str, payload: Dict[str, Any]) -> str:
+    """Подписанный токен: отдельный ключ на каждое назначение, нельзя подменить тип токена."""
+    key = hmac.new(cfg["client_secret"].encode("utf-8"), f"skymidi-{purpose}".encode("utf-8"), hashlib.sha256).digest()
     body = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii").rstrip("=")
-    sig = hmac.new(_qr_key(cfg), body.encode("ascii"), hashlib.sha256).hexdigest()
+    sig = hmac.new(key, body.encode("ascii"), hashlib.sha256).hexdigest()
     return f"{body}.{sig}"
 
 
-def read_qr_state(cfg: Dict[str, str], state: str) -> Optional[Dict[str, Any]]:
-    """Полезная нагрузка QR-state, если подпись верна и срок не истёк, иначе None."""
-    if not state or "." not in state:
+def _verify(cfg: Dict[str, str], purpose: str, token: str) -> Optional[Dict[str, Any]]:
+    """Нагрузка токена, если подпись верна и срок не истёк, иначе None."""
+    if not isinstance(token, str) or token.count(".") != 1 or len(token) > 2048:
         return None
-    body, sig = state.rsplit(".", 1)
-    expected = hmac.new(_qr_key(cfg), body.encode("ascii"), hashlib.sha256).hexdigest()
+    body, sig = token.split(".", 1)
+    key = hmac.new(cfg["client_secret"].encode("utf-8"), f"skymidi-{purpose}".encode("utf-8"), hashlib.sha256).digest()
+    expected = hmac.new(key, body.encode("ascii"), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, sig):
         return None
     try:
         payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
     except (ValueError, TypeError):
         return None
-    if not isinstance(payload, dict) or payload.get("qr") is not True:
+    if not isinstance(payload, dict) or int(payload.get("exp") or 0) < int(time.time()):
         return None
-    if int(payload.get("exp") or 0) < int(time.time()):
+    return payload
+
+
+def consume_nonce(nonce: str, exp: int) -> bool:
+    """Одноразовость: True только при первом использовании nonce. Старые записи чистим."""
+    now = int(time.time())
+    with _USED_LOCK:
+        for n in [n for n, e in _USED_NONCES.items() if e < now]:
+            del _USED_NONCES[n]
+        if not nonce or nonce in _USED_NONCES:
+            return False
+        _USED_NONCES[nonce] = exp
+        return True
+
+
+def make_qr_state(cfg: Dict[str, str], oauthsky_user_id: int, return_to: str = "/") -> str:
+    """State для QR, привязанный к аккаунту, который создал QR. Выдаёт только наш сервер."""
+    payload = {"n": secrets.token_hex(8), "exp": int(time.time()) + QR_STATE_TTL_S,
+               "rt": return_to[:512], "qr": True, "uid": int(oauthsky_user_id)}
+    return _sign(cfg, "qr-state", payload)
+
+
+def read_qr_state(cfg: Dict[str, str], state: str) -> Optional[Dict[str, Any]]:
+    """Нагрузка QR-state, если он наш, не просрочен и это QR (а не cookie-state)."""
+    payload = _verify(cfg, "qr-state", state)
+    if payload is None or payload.get("qr") is not True or not isinstance(payload.get("uid"), int):
+        return None
+    return payload
+
+
+def make_confirm_token(cfg: Dict[str, str], identity: Dict[str, Any], return_to: str) -> str:
+    """Токен страницы подтверждения: вход выполняется только после нажатия кнопки на этом устройстве."""
+    payload = {"n": secrets.token_hex(8), "exp": int(time.time()) + CONFIRM_TTL_S,
+               "id": int(identity["id"]), "login": str(identity.get("login", ""))[:120],
+               "role": str(identity.get("role", "user"))[:32], "rt": return_to[:512]}
+    return _sign(cfg, "qr-confirm", payload)
+
+
+def read_confirm_token(cfg: Dict[str, str], token: str) -> Optional[Dict[str, Any]]:
+    payload = _verify(cfg, "qr-confirm", token)
+    if payload is None or not isinstance(payload.get("id"), int):
         return None
     return payload
 
@@ -287,12 +328,18 @@ def _service_request(cfg: Dict[str, str], method: str, path: str, body: Optional
     """Запрос к service API OAuthSky. Секрет уходит только во внутренний адрес."""
     if not cfg.get("service_secret"):
         raise AuthError("служебный секрет OAuthSky не задан")
+    base = cfg.get("service_url") or ""
+    host = urlsplit(base).hostname or ""
+    # Секрет шлём только на явно заданный внутренний адрес: https или loopback
+    if not base or (urlsplit(base).scheme != "https" and host not in ("127.0.0.1", "localhost", "::1")):
+        raise AuthError("внутренний адрес OAuthSky не задан или небезопасен")
     try:
-        resp = requests.request(method, f"{cfg['internal_url']}{path}", json=body,
+        resp = requests.request(method, f"{base}{path}", json=body,
                                 headers={"X-Service-Admin-Secret": cfg["service_secret"]},
-                                timeout=HTTP_TIMEOUT_S)
+                                timeout=HTTP_TIMEOUT_S, allow_redirects=False)
     except requests.RequestException as exc:
         raise AuthError(f"сеть: {exc.__class__.__name__}") from exc
+    # Редирект мог бы переслать секрет на другой адрес: любой 3xx считаем ошибкой
     if resp.status_code not in (200, 201):
         raise AuthError(f"service API ответил {resp.status_code}")
     try:

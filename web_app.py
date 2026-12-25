@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import dataclasses
+from datetime import datetime, timezone
 import hashlib
 import hmac
 import ipaddress
@@ -422,6 +423,9 @@ def oauthsky_callback():
     # QR-вход: устройство B без cookie, достаточно подписанного state от нашего сервера
     qr_payload = auth.read_qr_state(cfg, received)
     if qr_payload is not None:
+        # Одноразовый state: повторное использование отклоняем
+        if not auth.consume_nonce(str(qr_payload.get("n", "")), int(qr_payload.get("exp") or 0)):
+            return _login_failed("invalid_state")
         return_to_raw = qr_payload.get("rt")
     else:
         # Обычный вход: state из cookie и из запроса должны совпадать, иначе code можно подсунуть чужой
@@ -438,6 +442,15 @@ def oauthsky_callback():
     except auth.AuthError as exc:
         log.warning("Обмен кода OAuthSky не удался: %s", exc)
         return _login_failed("exchange_failed")
+    if qr_payload is not None:
+        # QR должен отсканировать тот же аккаунт, который его создал
+        if int(oauth_user["id"]) != qr_payload["uid"]:
+            return _login_failed("invalid_state")
+        # Cookie не ставим: вход завершит страница подтверждения на этом устройстве
+        token = auth.make_confirm_token(cfg, oauth_user, return_to_raw or "/")
+        resp = redirect(f"/?qr_confirm={token}", code=302)
+        resp.delete_cookie(auth.COOKIE_STATE, path=auth.COOKIE_PATH_STATE)
+        return resp
     try:
         with db.connect() as conn:
             user = auth.upsert_user(conn, oauth_user)
@@ -451,6 +464,32 @@ def oauthsky_callback():
     resp = redirect(f"{return_to}{sep}oauthsky=1", code=302)
     _set_session_cookies(resp, session, refresh)
     resp.delete_cookie(auth.COOKIE_STATE, path=auth.COOKIE_PATH_STATE)
+    return resp
+
+
+@app.post("/api/auth/qr/confirm")
+def auth_qr_confirm():
+    """Подтверждение входа по QR на устройстве, куда пришёл QR. Только JSON: это защита от CSRF."""
+    cfg = auth.oauth_config()
+    if cfg is None or db.db_url() is None:
+        return jsonify(error="Вход недоступен"), 503
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="Некорректный запрос"), 400
+    payload = auth.read_confirm_token(cfg, data.get("token", ""))
+    if payload is None or not auth.consume_nonce(str(payload.get("n", "")), int(payload.get("exp") or 0)):
+        return jsonify(error="Ссылка устарела. Отсканируйте QR ещё раз"), 400
+    identity = {"id": payload["id"], "login": payload["login"], "role": payload["role"]}
+    try:
+        with db.connect() as conn:
+            user = auth.upsert_user(conn, identity)
+            session, refresh = auth.issue_session(conn, user["id"], request.headers.get("User-Agent", ""),
+                                                  _client_ip(), is_admin=user["is_admin"])
+    except Exception:  # noqa: BLE001
+        log.exception("Не удалось завершить вход по QR")
+        return jsonify(error="Не удалось войти"), 500
+    resp = jsonify(ok=True, login=user["login"], return_to=auth.safe_return_to(payload.get("rt")))
+    _set_session_cookies(resp, session, refresh)
     return resp
 
 
@@ -482,6 +521,24 @@ def _oauthsky_user_id(user_id: int) -> Optional[int]:
     return row["oauthsky_user_id"] if row else None
 
 
+# Не больше QR_CREATE_LIMIT создаваний за QR_CREATE_WINDOW_S на пользователя
+QR_CREATE_LIMIT = 10
+QR_CREATE_WINDOW_S = 600
+_QR_CREATES: Dict[int, list] = {}
+
+
+def _qr_create_allowed(user_id: int) -> bool:
+    now = time.time()
+    with _JOBS_LOCK:
+        times = [t for t in _QR_CREATES.get(user_id, []) if now - t < QR_CREATE_WINDOW_S]
+        if len(times) >= QR_CREATE_LIMIT:
+            _QR_CREATES[user_id] = times
+            return False
+        times.append(now)
+        _QR_CREATES[user_id] = times
+        return True
+
+
 @app.post("/api/account/qr")
 def account_qr_create():
     """QR для входа на другом устройстве. Картинку показываем в кабинете, без перехода на портал."""
@@ -489,19 +546,34 @@ def account_qr_create():
     if err:
         return err
     cfg = auth.oauth_config()
-    if cfg is None or not cfg["service_secret"]:
+    if cfg is None or not cfg["service_secret"] or not cfg["service_url"]:
         return jsonify(error="QR-вход пока недоступен"), 503
+    if not _qr_create_allowed(user["id"]):
+        return jsonify(error="Слишком много QR-кодов. Подождите немного"), 429
     oid = _oauthsky_user_id(user["id"])
     if not oid:
         return jsonify(error="Аккаунт не связан с SkyKraft"), 409
     try:
-        link = auth.create_qr_link(cfg, oid, auth.make_qr_state(cfg, "/"))
+        link = auth.create_qr_link(cfg, oid, auth.make_qr_state(cfg, oid, "/"))
     except auth.AuthError as exc:
         log.warning("Не удалось создать QR: %s", exc)
         return jsonify(error="Не удалось создать QR, попробуйте позже"), 502
     # login_url (с токеном в открытом виде) наружу не отдаём: в картинке он уже есть
     return jsonify(id=link.get("id"), qr_image_data_url=link.get("qr_image_data_url"),
-                   expires_at=link.get("expires_at"), ttl_seconds=link.get("ttl_seconds"))
+                   expires_at=_utc_iso(link.get("expires_at")), ttl_seconds=link.get("ttl_seconds"))
+
+
+def _utc_iso(value: Any) -> Optional[str]:
+    """Срок в UTC с суффиксом Z. OAuthSky отдаёт наивное UTC-время, браузер прочитал бы его как местное."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 @app.get("/api/account/qr/<int:link_id>")

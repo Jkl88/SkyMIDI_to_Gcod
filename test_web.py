@@ -566,14 +566,15 @@ class QrStateTests(unittest.TestCase):
 
     @unittest.skipUnless(HAS_FLASK, "нужен Flask")
     def test_roundtrip(self):
-        st = auth.make_qr_state(self.CFG, "/x")
+        st = auth.make_qr_state(self.CFG, 42, "/x")
         payload = auth.read_qr_state(self.CFG, st)
         self.assertTrue(payload["qr"])
+        self.assertEqual(payload["uid"], 42)
         self.assertEqual(payload["rt"], "/x")
 
     @unittest.skipUnless(HAS_FLASK, "нужен Flask")
     def test_tampered_or_foreign_rejected(self):
-        st = auth.make_qr_state(self.CFG)
+        st = auth.make_qr_state(self.CFG, 1)
         body, sig = st.rsplit(".", 1)
         self.assertIsNone(auth.read_qr_state(self.CFG, body + "." + "0" * len(sig)))
         self.assertIsNone(auth.read_qr_state({**self.CFG, "client_secret": "other"}, st))
@@ -585,7 +586,7 @@ class QrStateTests(unittest.TestCase):
         old = auth.QR_STATE_TTL_S
         auth.QR_STATE_TTL_S = -5
         try:
-            st = auth.make_qr_state(self.CFG)
+            st = auth.make_qr_state(self.CFG, 1)
         finally:
             auth.QR_STATE_TTL_S = old
         self.assertIsNone(auth.read_qr_state(self.CFG, st))
@@ -600,8 +601,10 @@ class QrLoginTests(_DbBase):
         self._old_secret = os.environ.get("SKYMIDI_OAUTHSKY_SERVICE_SECRET")
         os.environ["SKYMIDI_OAUTHSKY_SERVICE_SECRET"] = "svc-secret"
         self.calls = []
+        web_app._QR_CREATES.clear()  # счётчик по внутреннему id: id в тестовой базе повторяются
 
     def tearDown(self):
+        web_app._QR_CREATES.clear()
         if self._old_secret is None:
             os.environ.pop("SKYMIDI_OAUTHSKY_SERVICE_SECRET", None)
         else:
@@ -612,7 +615,7 @@ class QrLoginTests(_DbBase):
         def create(cfg, oid, state):
             self.calls.append(("create", oid))
             return {"id": 7, "qr_image_data_url": "data:image/png;base64,AAAA",
-                    "expires_at": "2099-01-01T00:00:30Z", "ttl_seconds": 30,
+                    "expires_at": "2099-01-01T00:00:30", "ttl_seconds": 30,
                     "login_url": "https://oauth.test/qr-login?token=SECRET"}
         def stat(cfg, oid, link_id):
             self.calls.append(("status", oid, link_id))
@@ -623,9 +626,9 @@ class QrLoginTests(_DbBase):
     def restore(self):
         auth.create_qr_link, auth.qr_link_status = self._old
 
-    def test_device_b_logs_in_without_cookie(self):
+    def test_device_b_needs_confirmation_before_cookies(self):
         cfg = auth.oauth_config()
-        st = auth.make_qr_state(cfg, "/")
+        st = auth.make_qr_state(cfg, 77, "/")
         c = web_app.app.test_client()  # другой браузер: без cookie состояния
         old = auth.exchange_code
         auth.exchange_code = lambda cfg, code: {"id": 77, "login": "phone", "role": "user"}
@@ -634,12 +637,65 @@ class QrLoginTests(_DbBase):
         finally:
             auth.exchange_code = old
         self.assertEqual(r.status_code, 302)
-        self.assertIn("oauthsky=1", r.headers["Location"])
-        self.assertEqual(c.get("/api/auth/me").get_json()["login"], "phone")
+        self.assertIn("/?qr_confirm=", r.headers["Location"])
+        self.assertIsNone(c.get_cookie(auth.COOKIE_SESSION))  # сессии ещё нет
+        self.assertEqual(c.get("/api/auth/me").status_code, 401)
+
+    def test_confirm_creates_session_once(self):
+        cfg = auth.oauth_config()
+        st = auth.make_qr_state(cfg, 78, "/")
+        c = web_app.app.test_client()
+        old = auth.exchange_code
+        auth.exchange_code = lambda cfg, code: {"id": 78, "login": "phone", "role": "user"}
+        try:
+            r = c.get(f"/api/auth/oauthsky/callback?code=abc&state={st}")
+        finally:
+            auth.exchange_code = old
+        token = r.headers["Location"].split("qr_confirm=", 1)[1]
+        self.assertEqual(c.post("/api/auth/qr/confirm", json={"token": "bad"}).status_code, 400)
+        ok = c.post("/api/auth/qr/confirm", json={"token": token})
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.get_json()["login"], "phone")
+        self.assertEqual(c.get("/api/auth/me").status_code, 200)
+        # повторное подтверждение того же токена отклоняется
+        self.assertEqual(c.post("/api/auth/qr/confirm", json={"token": token}).status_code, 400)
+
+    def test_confirm_requires_json(self):
+        cfg = auth.oauth_config()
+        token = auth.make_confirm_token(cfg, {"id": 79, "login": "x", "role": "user"}, "/")
+        c = web_app.app.test_client()
+        r = c.post("/api/auth/qr/confirm", data={"token": token})  # форма, не JSON: CSRF-путь закрыт
+        self.assertEqual(r.status_code, 400)
+        self.assertIsNone(c.get_cookie(auth.COOKIE_SESSION))
+
+    def test_qr_state_is_single_use(self):
+        cfg = auth.oauth_config()
+        st = auth.make_qr_state(cfg, 80, "/")
+        old = auth.exchange_code
+        auth.exchange_code = lambda cfg, code: {"id": 80, "login": "a", "role": "user"}
+        try:
+            first = web_app.app.test_client().get(f"/api/auth/oauthsky/callback?code=abc&state={st}")
+            second = web_app.app.test_client().get(f"/api/auth/oauthsky/callback?code=abc&state={st}")
+        finally:
+            auth.exchange_code = old
+        self.assertIn("qr_confirm=", first.headers["Location"])
+        self.assertIn("oauthsky_error=invalid_state", second.headers["Location"])
+
+    def test_other_account_cannot_use_qr(self):
+        """QR создан для аккаунта 81, а код выдан аккаунтом 82: вход отклоняем."""
+        cfg = auth.oauth_config()
+        st = auth.make_qr_state(cfg, 81, "/")
+        old = auth.exchange_code
+        auth.exchange_code = lambda cfg, code: {"id": 82, "login": "other", "role": "user"}
+        try:
+            r = web_app.app.test_client().get(f"/api/auth/oauthsky/callback?code=abc&state={st}")
+        finally:
+            auth.exchange_code = old
+        self.assertIn("oauthsky_error=invalid_state", r.headers["Location"])
 
     def test_forged_qr_state_rejected(self):
         cfg = auth.oauth_config()
-        st = auth.make_qr_state(cfg)
+        st = auth.make_qr_state(cfg, 1)
         forged = st.rsplit(".", 1)[0] + ".deadbeef"
         r = web_app.app.test_client().get(f"/api/auth/oauthsky/callback?code=abc&state={forged}")
         self.assertIn("oauthsky_error=invalid_state", r.headers["Location"])
@@ -655,6 +711,7 @@ class QrLoginTests(_DbBase):
         body = r.get_json()
         self.assertEqual(body["qr_image_data_url"], "data:image/png;base64,AAAA")
         self.assertNotIn("login_url", body)
+        self.assertEqual(body["expires_at"], "2099-01-01T00:00:30Z")  # наивное UTC из OAuthSky стало UTC с Z
         self.assertNotIn("SECRET", r.get_data(as_text=True))
         self.assertEqual(self.calls[0], ("create", 60))  # oauthsky_user_id текущего пользователя
 
@@ -677,13 +734,60 @@ class QrLoginTests(_DbBase):
         self.assertEqual(web_app.app.test_client().post("/api/account/qr").status_code, 401)
         self.assertEqual(web_app.app.test_client().get("/api/account/qr/1").status_code, 401)
 
+    def test_qr_creation_is_rate_limited(self):
+        c = self.login(63, "spammer")
+        self.fake_service()
+        old = web_app.QR_CREATE_LIMIT
+        web_app.QR_CREATE_LIMIT = 2
+        try:
+            self.assertEqual(c.post("/api/account/qr").status_code, 200)
+            self.assertEqual(c.post("/api/account/qr").status_code, 200)
+            self.assertEqual(c.post("/api/account/qr").status_code, 429)
+        finally:
+            web_app.QR_CREATE_LIMIT = old
+            self.restore()
+
+    def test_qr_needs_explicit_internal_url(self):
+        c = self.login(64, "owner")
+        old = os.environ.pop("SKYMIDI_OAUTHSKY_INTERNAL_URL", None)
+        try:
+            self.assertEqual(c.post("/api/account/qr").status_code, 503)
+        finally:
+            if old is not None:
+                os.environ["SKYMIDI_OAUTHSKY_INTERNAL_URL"] = old
+
+    def test_service_refuses_redirects_and_public_hosts(self):
+        class R:
+            def __init__(self, code):
+                self.status_code = code
+            def json(self):
+                return {"status": "pending"}
+        calls = []
+        def fake(code):
+            def request(method, url, json=None, headers=None, timeout=None, allow_redirects=True):
+                calls.append(allow_redirects)
+                return R(code)
+            return request
+        cfg = auth.oauth_config()
+        old = auth.requests.request
+        try:
+            auth.requests.request = fake(302)
+            with self.assertRaises(auth.AuthError):
+                auth.qr_link_status(cfg, 5, 9)
+            self.assertEqual(calls[-1], False)  # редиректы не следуем
+            auth.requests.request = fake(200)
+            with self.assertRaises(auth.AuthError):
+                auth.qr_link_status({**cfg, "service_url": "http://oauth.example.com"}, 5, 9)
+        finally:
+            auth.requests.request = old
+
     def test_service_request_sends_secret_only_to_internal_url(self):
         seen = {}
         class R:
             status_code = 200
             def json(self):
                 return {"status": "pending"}
-        def fake_request(method, url, json=None, headers=None, timeout=None):
+        def fake_request(method, url, json=None, headers=None, timeout=None, allow_redirects=True):
             seen.update(url=url, headers=headers, method=method)
             return R()
         cfg = auth.oauth_config()
