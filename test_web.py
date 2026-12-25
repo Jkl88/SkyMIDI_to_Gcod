@@ -223,6 +223,32 @@ class WebApiTests(unittest.TestCase):
         finally:
             web_app.MAX_BYTES_PER_CLIENT = old
 
+    def test_point_limit_stops_conversion_early(self):
+        import midi2gcode
+        old = midi2gcode.MAX_POINTS
+        midi2gcode.MAX_POINTS = 5
+        try:
+            with self.assertRaises(ValueError):
+                convert_bytes(midi_bytes([(i * 1.0, i * 1.0 + 0.5, 60 + i, 0) for i in range(10)]))
+        finally:
+            midi2gcode.MAX_POINTS = old
+
+    def test_convert_slots_busy_returns_503(self):
+        held = 0
+        while web_app._CONVERT_SLOTS.acquire(blocking=False):
+            held += 1
+        try:
+            r = self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)]))
+            self.assertEqual(r.status_code, 503)
+        finally:
+            for _ in range(held):
+                web_app._CONVERT_SLOTS.release()
+
+    def test_convert_releases_slot(self):
+        before = web_app._CONVERT_SLOTS._value
+        self.assertEqual(self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)])).status_code, 201)
+        self.assertEqual(web_app._CONVERT_SLOTS._value, before)
+
     def test_oversized_gcode_is_refused(self):
         old = web_app.MAX_GCODE_BYTES
         web_app.MAX_GCODE_BYTES = 10

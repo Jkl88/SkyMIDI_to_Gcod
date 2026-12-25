@@ -21,6 +21,7 @@ import os
 import re
 import stat
 import tempfile
+import threading
 import time
 import uuid
 
@@ -48,6 +49,8 @@ MAX_BYTES_PER_CLIENT = int(os.environ.get("SKYMIDI_MAX_BYTES_PER_CLIENT", 30 * 1
 # Один G-code больше этого не сохраняем (защита от огромных мелодий)
 MAX_GCODE_BYTES = int(os.environ.get("SKYMIDI_MAX_GCODE_BYTES", 8 * 1024 * 1024))
 _KIND_EXT = {"midi": ".mid", "gcode": ".gcode"}
+# Сколько конвертаций одновременно держат память (G-code строится целиком)
+_CONVERT_SLOTS = threading.BoundedSemaphore(int(os.environ.get("SKYMIDI_CONVERT_SLOTS", 2)))
 # Секрет для хеширования владельцев: ID клиентов в хранилище не видны и не обратимы
 _OWNER_KEY = os.urandom(32)
 # В проде задаётся systemd (StateDirectory). Без переменной берём случайный
@@ -337,6 +340,13 @@ def _stats_dict(stats: Stats) -> Dict[str, Any]:
 
 @app.post("/api/convert")
 def convert():
+    owner = _client_key()
+    # Квоту проверяем до тяжёлой работы: переполненный клиент не грузит конвертер
+    quota = _quota_error(0, owner)
+    if quota:
+        return jsonify(error=quota[0]), quota[1]
+    if not _CONVERT_SLOTS.acquire(blocking=False):
+        return jsonify(error="Сервер занят конвертациями, попробуйте через минуту"), 503
     try:
         cfg = config_from_form(request.form.get("config"))
         midi_id = request.form.get("midi_id")
@@ -353,8 +363,9 @@ def convert():
     except Exception:  # noqa: BLE001 - не отдаём клиенту внутренности
         app.logger.exception("Ошибка конвертации")
         return jsonify(error="Не удалось конвертировать файл"), 500
+    finally:
+        _CONVERT_SLOTS.release()
 
-    owner = _client_key()
     payload = gcode.encode("ascii")
     if len(payload) > MAX_GCODE_BYTES:
         return jsonify(error="Мелодия слишком длинная для конвертации"), 413
