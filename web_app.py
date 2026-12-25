@@ -14,6 +14,7 @@ import dataclasses
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import math
 import os
@@ -43,6 +44,10 @@ MAX_STORED_FILES = int(os.environ.get("SKYMIDI_MAX_FILES", 500))
 # Общий предел байт на диске и предел файлов на одного клиента
 MAX_STORED_BYTES = int(os.environ.get("SKYMIDI_MAX_BYTES", 200 * 1024 * 1024))
 MAX_FILES_PER_CLIENT = int(os.environ.get("SKYMIDI_MAX_PER_CLIENT", 20))
+MAX_BYTES_PER_CLIENT = int(os.environ.get("SKYMIDI_MAX_BYTES_PER_CLIENT", 30 * 1024 * 1024))
+# Один G-code больше этого не сохраняем (защита от огромных мелодий)
+MAX_GCODE_BYTES = int(os.environ.get("SKYMIDI_MAX_GCODE_BYTES", 8 * 1024 * 1024))
+_KIND_EXT = {"midi": ".mid", "gcode": ".gcode"}
 # Секрет для хеширования владельцев: ID клиентов в хранилище не видны и не обратимы
 _OWNER_KEY = os.urandom(32)
 # В проде задаётся systemd (StateDirectory). Без переменной берём случайный
@@ -100,26 +105,43 @@ def _stored_bytes() -> int:
     return total
 
 
+def _normalize_ip(raw: str) -> str:
+    """Приводит адрес к ключу клиента: IPv4-mapped -> IPv4, IPv6 -> /64."""
+    try:
+        ip = ipaddress.ip_address(raw.strip())
+    except ValueError:
+        return "unknown"
+    if ip.version == 6:
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        # Один провайдер выдаёт целый /64: считаем всё /64 одним клиентом
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False).network_address)
+    return str(ip)
+
+
 def _client_key() -> str:
     """Хеш клиента. За Caddy берём X-Real-IP, но только от локального прокси."""
     ip = request.remote_addr or ""
     if ip in ("127.0.0.1", "::1"):
         ip = request.headers.get("X-Real-IP", ip)
-    return hmac.new(_OWNER_KEY, ip.encode(), hashlib.sha256).hexdigest()[:24]
+    key = _normalize_ip(ip)
+    return hmac.new(_OWNER_KEY, key.encode(), hashlib.sha256).hexdigest()[:24]
 
 
-def _owned_count(owner: str) -> int:
-    count = 0
+def _owned_stats(owner: str) -> Tuple[int, int]:
+    """(число элементов, сумма размеров) клиента по метаданным."""
+    count = total = 0
     for name in os.listdir(DATA_DIR):
         if not name.endswith(".json"):
             continue
         try:
-            with open(os.path.join(DATA_DIR, name), "rb") as f:
-                if json.loads(f.read().decode("utf-8")).get("owner") == owner:
-                    count += 1
+            meta = json.loads(_read_private(os.path.join(DATA_DIR, name)).decode("utf-8"))
         except (OSError, ValueError):
-            pass
-    return count
+            continue
+        if meta.get("owner") == owner:
+            count += 1
+            total += int(meta.get("size", 0))
+    return count, total
 
 
 def _quota_error(new_bytes: int, owner: str):
@@ -127,7 +149,8 @@ def _quota_error(new_bytes: int, owner: str):
     _ensure_dir()
     if len(os.listdir(DATA_DIR)) >= MAX_STORED_FILES or _stored_bytes() + new_bytes > MAX_STORED_BYTES:
         return "Сервер занят, попробуйте через несколько минут", 503
-    if _owned_count(owner) >= MAX_FILES_PER_CLIENT:
+    count, used = _owned_stats(owner)
+    if count >= MAX_FILES_PER_CLIENT or used + new_bytes > MAX_BYTES_PER_CLIENT:
         return "Слишком много файлов с вашего адреса, подождите до 30 минут", 429
     return None
 
@@ -148,15 +171,26 @@ def _write_meta(item_id: str, meta: Dict[str, Any]) -> None:
                    json.dumps(meta, ensure_ascii=False).encode("utf-8"))
 
 
-def _read_meta(item_id: str) -> Optional[Dict[str, Any]]:
-    try:
-        return json.loads(_read_private(os.path.join(DATA_DIR, item_id + ".json")).decode("utf-8"))
-    except FileNotFoundError:
+def _get_item(item_id: str, kind: str) -> Optional[Dict[str, Any]]:
+    """Метаданные элемента нужного типа, если его полезная нагрузка на месте."""
+    if not _valid_id(item_id):
         return None
+    try:
+        meta = json.loads(_read_private(os.path.join(DATA_DIR, item_id + ".json")).decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if meta.get("kind") != kind:
+        return None  # MIDI-ID нельзя использовать как G-code и наоборот
+    if not os.path.exists(os.path.join(DATA_DIR, item_id + _KIND_EXT[kind])):
+        return None
+    return meta
 
 
-def _remove_item(item_id: str, ext: str) -> None:
-    for suffix in (ext, ".json"):
+def _remove_item(item_id: str, kind: str) -> None:
+    """Удаляет элемент только если его тип совпадает. Чужой тип не трогаем."""
+    if _get_item(item_id, kind) is None:
+        return
+    for suffix in (_KIND_EXT[kind], ".json"):
         try:
             os.remove(os.path.join(DATA_DIR, item_id + suffix))
         except FileNotFoundError:
@@ -261,22 +295,22 @@ def upload_midi():
     item_id = uuid.uuid4().hex
     name = _safe_name(upload.filename, "midi") + ".mid"
     _write_private(os.path.join(DATA_DIR, item_id + ".mid"), data)
-    _write_meta(item_id, {"name": name, "size": len(data), "created": time.time(), "owner": owner})
+    _write_meta(item_id, {"kind": "midi", "name": name, "size": len(data),
+                          "created": time.time(), "owner": owner})
     return jsonify(id=item_id, name=name, size=len(data)), 201
 
 
 @app.get("/api/midi/<item_id>")
 def get_midi(item_id: str):
-    meta = _read_meta(item_id) if _valid_id(item_id) else None
-    if meta is None or not os.path.exists(os.path.join(DATA_DIR, item_id + ".mid")):
+    meta = _get_item(item_id, "midi")
+    if meta is None:
         return jsonify(error="Файл не найден или истёк"), 404
     return jsonify(id=item_id, name=meta["name"], size=meta["size"])
 
 
 @app.delete("/api/midi/<item_id>")
 def delete_midi(item_id: str):
-    if _valid_id(item_id):
-        _remove_item(item_id, ".mid")
+    _remove_item(item_id, "midi")
     return jsonify(ok=True)
 
 
@@ -284,11 +318,10 @@ def delete_midi(item_id: str):
 
 def _load_midi(item_id: str) -> Tuple[bytes, str]:
     """Возвращает (данные, имя) загруженного ранее MIDI."""
-    meta = _read_meta(item_id) if _valid_id(item_id) else None
-    path = os.path.join(DATA_DIR, item_id + ".mid")
-    if meta is None or not os.path.exists(path):
+    meta = _get_item(item_id, "midi")
+    if meta is None:
         raise ValueError("Файл не найден или истёк. Загрузите MIDI заново.")
-    return _read_private(path), meta["name"]
+    return _read_private(os.path.join(DATA_DIR, item_id + ".mid")), meta["name"]
 
 
 def _stats_dict(stats: Stats) -> Dict[str, Any]:
@@ -323,25 +356,27 @@ def convert():
 
     owner = _client_key()
     payload = gcode.encode("ascii")
+    if len(payload) > MAX_GCODE_BYTES:
+        return jsonify(error="Мелодия слишком длинная для конвертации"), 413
     quota = _quota_error(len(payload), owner)
     if quota:
         return jsonify(error=quota[0]), quota[1]
     gid = uuid.uuid4().hex
     out_name = _safe_name(midi_name) + ".gcode"
     _write_private(os.path.join(DATA_DIR, gid + ".gcode"), payload)
-    _write_meta(gid, {"name": out_name, "created": time.time(), "owner": owner})
+    _write_meta(gid, {"kind": "gcode", "name": out_name, "size": len(payload),
+                      "created": time.time(), "owner": owner})
     return jsonify(id=gid, name=out_name, stats=_stats_dict(stats)), 201
 
 
 @app.get("/api/gcode/<item_id>")
 def download_gcode(item_id: str):
     """Отдаёт G-code и сразу удаляет его с сервера."""
-    meta = _read_meta(item_id) if _valid_id(item_id) else None
-    path = os.path.join(DATA_DIR, item_id + ".gcode")
-    if meta is None or not os.path.exists(path):
+    meta = _get_item(item_id, "gcode")
+    if meta is None:
         return jsonify(error="Файл не найден или истёк"), 404
-    body = _read_private(path)
-    _remove_item(item_id, ".gcode")
+    body = _read_private(os.path.join(DATA_DIR, item_id + ".gcode"))
+    _remove_item(item_id, "gcode")
     resp = Response(body, mimetype="text/plain")
     resp.headers["Content-Disposition"] = f'attachment; filename="{meta["name"]}"'
     return resp
@@ -349,8 +384,7 @@ def download_gcode(item_id: str):
 
 @app.delete("/api/gcode/<item_id>")
 def delete_gcode(item_id: str):
-    if _valid_id(item_id):
-        _remove_item(item_id, ".gcode")
+    _remove_item(item_id, "gcode")
     return jsonify(ok=True)
 
 

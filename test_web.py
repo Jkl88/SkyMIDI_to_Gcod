@@ -203,6 +203,41 @@ class WebApiTests(unittest.TestCase):
         finally:
             web_app.MAX_FILES_PER_CLIENT = old
 
+    def test_delete_gcode_with_midi_id_keeps_midi_and_quota(self):
+        mid = self.upload().get_json()["id"]
+        self.client.delete(f"/api/gcode/{mid}")
+        self.assertEqual(self.client.get(f"/api/midi/{mid}").status_code, 200)
+        self.assertEqual(self.client.get(f"/api/gcode/{mid}").status_code, 404)
+        with web_app.app.test_request_context("/", environ_base={"REMOTE_ADDR": "127.0.0.1"}):
+            key = web_app._client_key()
+        count, _ = web_app._owned_stats(key)
+        self.assertEqual(count, 1)
+
+    def test_per_client_byte_quota(self):
+        data = midi_bytes([(0.0, 1.0, 69, 0)])
+        old = web_app.MAX_BYTES_PER_CLIENT
+        web_app.MAX_BYTES_PER_CLIENT = len(data) + 10  # одного файла хватает, двух — нет
+        try:
+            self.assertEqual(self.upload(data=data).status_code, 201)
+            self.assertEqual(self.upload(data=data).status_code, 429)
+        finally:
+            web_app.MAX_BYTES_PER_CLIENT = old
+
+    def test_oversized_gcode_is_refused(self):
+        old = web_app.MAX_GCODE_BYTES
+        web_app.MAX_GCODE_BYTES = 10
+        try:
+            r = self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)]))
+            self.assertEqual(r.status_code, 413)
+        finally:
+            web_app.MAX_GCODE_BYTES = old
+
+    def test_ipv6_rotation_inside_64_is_one_client(self):
+        self.assertEqual(web_app._normalize_ip("2001:db8:1:2::5"),
+                         web_app._normalize_ip("2001:db8:1:2:ffff::9"))
+        self.assertEqual(web_app._normalize_ip("::ffff:1.2.3.4"), "1.2.3.4")
+        self.assertEqual(web_app._normalize_ip("garbage"), "unknown")
+
     def test_total_byte_budget(self):
         old = web_app.MAX_STORED_BYTES
         web_app.MAX_STORED_BYTES = 10
