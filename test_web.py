@@ -626,45 +626,51 @@ class QrLoginTests(_DbBase):
     def restore(self):
         auth.create_qr_link, auth.qr_link_status = self._old
 
-    def test_device_b_needs_confirmation_before_cookies(self):
+    def _callback(self, c, oid, login):
         cfg = auth.oauth_config()
-        st = auth.make_qr_state(cfg, 77, "/")
-        c = web_app.app.test_client()  # другой браузер: без cookie состояния
+        st = auth.make_qr_state(cfg, oid, "/")
         old = auth.exchange_code
-        auth.exchange_code = lambda cfg, code: {"id": 77, "login": "phone", "role": "user"}
+        auth.exchange_code = lambda cfg, code: {"id": oid, "login": login, "role": "user"}
         try:
-            r = c.get(f"/api/auth/oauthsky/callback?code=abc&state={st}")
+            return c.get(f"/api/auth/oauthsky/callback?code=abc&state={st}")
         finally:
             auth.exchange_code = old
+
+    def test_device_b_needs_confirmation_before_cookies(self):
+        c = web_app.app.test_client()  # телефон: без cookie состояния входа
+        r = self._callback(c, 77, "phone")
         self.assertEqual(r.status_code, 302)
-        self.assertIn("/?qr_confirm=", r.headers["Location"])
-        self.assertIsNone(c.get_cookie(auth.COOKIE_SESSION))  # сессии ещё нет
-        self.assertEqual(c.get("/api/auth/me").status_code, 401)
+        self.assertEqual(r.headers["Location"], "/?qr_confirm=1")  # токена в URL нет
+        self.assertIsNotNone(c.get_cookie(auth.COOKIE_QR, path=auth.COOKIE_PATH_QR))  # токен в HttpOnly-cookie
+        self.assertEqual(c.get("/api/auth/me").status_code, 401)   # сессии ещё нет
+        self.assertEqual(c.get("/api/auth/qr/pending").get_json()["login"], "phone")
 
     def test_confirm_creates_session_once(self):
-        cfg = auth.oauth_config()
-        st = auth.make_qr_state(cfg, 78, "/")
         c = web_app.app.test_client()
-        old = auth.exchange_code
-        auth.exchange_code = lambda cfg, code: {"id": 78, "login": "phone", "role": "user"}
-        try:
-            r = c.get(f"/api/auth/oauthsky/callback?code=abc&state={st}")
-        finally:
-            auth.exchange_code = old
-        token = r.headers["Location"].split("qr_confirm=", 1)[1]
-        self.assertEqual(c.post("/api/auth/qr/confirm", json={"token": "bad"}).status_code, 400)
-        ok = c.post("/api/auth/qr/confirm", json={"token": token})
+        self._callback(c, 78, "phone")
+        ok = c.post("/api/auth/qr/confirm", json={})
         self.assertEqual(ok.status_code, 200)
         self.assertEqual(ok.get_json()["login"], "phone")
         self.assertEqual(c.get("/api/auth/me").status_code, 200)
-        # повторное подтверждение того же токена отклоняется
-        self.assertEqual(c.post("/api/auth/qr/confirm", json={"token": token}).status_code, 400)
+        # повторное подтверждение без нового входа отклоняется
+        self.assertEqual(c.post("/api/auth/qr/confirm", json={}).status_code, 400)
+
+    def test_confirm_without_cookie_is_rejected(self):
+        c = web_app.app.test_client()  # другой браузер: cookie токена не его
+        self.assertEqual(c.post("/api/auth/qr/confirm", json={}).status_code, 400)
+        self.assertEqual(c.get("/api/auth/qr/pending").status_code, 404)
+
+    def test_cancel_invalidates_token(self):
+        c = web_app.app.test_client()
+        self._callback(c, 79, "phone")
+        self.assertEqual(c.post("/api/auth/qr/cancel", json={}).status_code, 200)
+        self.assertEqual(c.post("/api/auth/qr/confirm", json={}).status_code, 400)
+        self.assertEqual(c.get("/api/auth/me").status_code, 401)
 
     def test_confirm_requires_json(self):
-        cfg = auth.oauth_config()
-        token = auth.make_confirm_token(cfg, {"id": 79, "login": "x", "role": "user"}, "/")
         c = web_app.app.test_client()
-        r = c.post("/api/auth/qr/confirm", data={"token": token})  # форма, не JSON: CSRF-путь закрыт
+        self._callback(c, 80, "phone")
+        r = c.post("/api/auth/qr/confirm", data={"x": "1"})  # форма, не JSON: CSRF-путь закрыт
         self.assertEqual(r.status_code, 400)
         self.assertIsNone(c.get_cookie(auth.COOKIE_SESSION))
 

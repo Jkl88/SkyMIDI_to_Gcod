@@ -448,8 +448,11 @@ def oauthsky_callback():
             return _login_failed("invalid_state")
         # Cookie не ставим: вход завершит страница подтверждения на этом устройстве
         token = auth.make_confirm_token(cfg, oauth_user, return_to_raw or "/")
-        resp = redirect(f"/?qr_confirm={token}", code=302)
+        # Токен уходит в HttpOnly-cookie этого браузера, а не в URL: в логах и истории его нет
+        resp = redirect("/?qr_confirm=1", code=302)
         resp.delete_cookie(auth.COOKIE_STATE, path=auth.COOKIE_PATH_STATE)
+        resp.set_cookie(auth.COOKIE_QR, token, max_age=auth.CONFIRM_TTL_S, httponly=True,
+                        samesite="Lax", secure=COOKIE_SECURE, path=auth.COOKIE_PATH_QR)
         return resp
     try:
         with db.connect() as conn:
@@ -467,18 +470,38 @@ def oauthsky_callback():
     return resp
 
 
+def _qr_token_from_cookie():
+    """Токен подтверждения из cookie этого браузера (в URL и в JS он не попадает)."""
+    cfg = auth.oauth_config()
+    if cfg is None:
+        return None, None
+    return cfg, auth.read_confirm_token(cfg, request.cookies.get(auth.COOKIE_QR, ""))
+
+
+def _clear_qr_cookie(resp):
+    resp.delete_cookie(auth.COOKIE_QR, path=auth.COOKIE_PATH_QR)
+    return resp
+
+
+@app.get("/api/auth/qr/pending")
+def auth_qr_pending():
+    """Логин, за который ждём подтверждения. Токен отдаём только как логин, без самого токена."""
+    cfg, payload = _qr_token_from_cookie()
+    if payload is None:
+        return jsonify(error="Запрос входа не найден или устарел"), 404
+    return jsonify(login=payload["login"])
+
+
 @app.post("/api/auth/qr/confirm")
 def auth_qr_confirm():
-    """Подтверждение входа по QR на устройстве, куда пришёл QR. Только JSON: это защита от CSRF."""
-    cfg = auth.oauth_config()
+    """Подтверждение входа по QR на устройстве, куда пришёл QR. Только JSON и cookie этого браузера."""
+    if request.get_json(silent=True) is None:
+        return jsonify(error="Некорректный запрос"), 400
+    cfg, payload = _qr_token_from_cookie()
     if cfg is None or db.db_url() is None:
         return jsonify(error="Вход недоступен"), 503
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        return jsonify(error="Некорректный запрос"), 400
-    payload = auth.read_confirm_token(cfg, data.get("token", ""))
     if payload is None or not auth.consume_nonce(str(payload.get("n", "")), int(payload.get("exp") or 0)):
-        return jsonify(error="Ссылка устарела. Отсканируйте QR ещё раз"), 400
+        return _clear_qr_cookie(jsonify(error="Запрос входа устарел. Отсканируйте QR ещё раз")), 400
     identity = {"id": payload["id"], "login": payload["login"], "role": payload["role"]}
     try:
         with db.connect() as conn:
@@ -487,10 +510,21 @@ def auth_qr_confirm():
                                                   _client_ip(), is_admin=user["is_admin"])
     except Exception:  # noqa: BLE001
         log.exception("Не удалось завершить вход по QR")
-        return jsonify(error="Не удалось войти"), 500
+        return _clear_qr_cookie(jsonify(error="Не удалось войти")), 500
     resp = jsonify(ok=True, login=user["login"], return_to=auth.safe_return_to(payload.get("rt")))
     _set_session_cookies(resp, session, refresh)
-    return resp
+    return _clear_qr_cookie(resp)
+
+
+@app.post("/api/auth/qr/cancel")
+def auth_qr_cancel():
+    """Отмена: токен аннулируем, чтобы его нельзя было подтвердить позже."""
+    if request.get_json(silent=True) is None:
+        return jsonify(error="Некорректный запрос"), 400
+    _, payload = _qr_token_from_cookie()
+    if payload is not None:
+        auth.consume_nonce(str(payload.get("n", "")), int(payload.get("exp") or 0))
+    return _clear_qr_cookie(jsonify(ok=True))
 
 
 @app.get("/api/auth/me")

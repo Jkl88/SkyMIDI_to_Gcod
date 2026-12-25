@@ -29,6 +29,9 @@ COOKIE_SESSION = "skymidi_session"
 COOKIE_REFRESH = "skymidi_refresh"
 COOKIE_STATE = "skymidi_oauth"
 COOKIE_PATH_STATE = "/api/auth/oauthsky"
+# Токен подтверждения QR: только на устройстве, куда пришёл QR, и только на пути подтверждения
+COOKIE_QR = "skymidi_qr"
+COOKIE_PATH_QR = "/api/auth/qr"
 SESSION_TTL_S = 15 * 60
 # Обновление сессии не проверяет блокировку и роль в OAuthSky, поэтому срок ограничен:
 # заблокированный пользователь потеряет доступ не позже чем через REFRESH_TTL_S,

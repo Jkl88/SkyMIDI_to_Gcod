@@ -170,37 +170,49 @@
   }
 
   // ---------- Подтверждение входа по QR ----------
-  // Токен подписан сервером; здесь только показываем логин из содержимого (проверка — на сервере при нажатии)
-  function showQrConfirm(token) {
+  // Токен лежит в HttpOnly-cookie этого браузера: в JS и в адресной строке его нет
+  async function showQrConfirm() {
+    const dlg = $("#qrConfirm");
+    const errBox = $("#qrConfirmError");
+    errBox.hidden = true;
     let login = "";
     try {
-      const body = token.split(".")[0].replace(/-/g, "+").replace(/_/g, "/");
-      login = JSON.parse(atob(body.padEnd(body.length + (4 - (body.length % 4)) % 4, "=")))["login"] || "";
-    } catch (_) { /* покажем без логина */ }
-    $("#qrConfirmText").textContent = login
-      ? `Вход по QR-коду как «${login}». Если это не вы, нажмите «Отмена».`
-      : "Вход по QR-коду. Если это не вы, нажмите «Отмена».";
-    $("#qrConfirmError").hidden = true;
-    $("#qrConfirm").hidden = false;
+      const resp = await fetch("/api/auth/qr/pending");
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        message(data.error || "Запрос входа не найден", "error");
+        return;
+      }
+      login = data.login;
+    } catch (_) {
+      message("Нет связи с сервером", "error");
+      return;
+    }
+    $("#qrConfirmText").textContent = `Вход по QR-коду как «${login}». Если это не вы, нажмите «Отмена».`;
+    dlg.hidden = false;
     $("#qrConfirmYes").onclick = async () => {
       $("#qrConfirmYes").disabled = true;
       try {
         const resp = await fetch("/api/auth/qr/confirm", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ token }),
+          body: "{}",
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) throw new Error(data.error || `Ошибка сервера (${resp.status})`);
-        location.replace((data.return_to || "/") + (String(data.return_to || "/").includes("?") ? "&" : "?") + "oauthsky=1");
+        const back = data.return_to || "/";
+        location.replace(back + (back.includes("?") ? "&" : "?") + "oauthsky=1");
       } catch (err) {
-        $("#qrConfirmError").textContent = err.message;
-        $("#qrConfirmError").hidden = false;
+        errBox.textContent = err.message;
+        errBox.hidden = false;
         $("#qrConfirmYes").disabled = false;
       }
     };
-    $("#qrConfirmNo").onclick = () => {
-      $("#qrConfirm").hidden = true;
+    $("#qrConfirmNo").onclick = async () => {
+      dlg.hidden = true;
+      try {
+        await fetch("/api/auth/qr/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      } catch (_) { /* токен истечёт сам */ }
       message("Вход по QR отменён");
     };
   }
@@ -209,9 +221,8 @@
   function handleLoginReturn() {
     const params = new URLSearchParams(location.search);
     if (params.has("qr_confirm")) {
-      const token = params.get("qr_confirm");
       history.replaceState(null, "", "/");
-      if (token) showQrConfirm(token);
+      showQrConfirm();
       return;
     }
     if (params.has("oauthsky") || params.has("oauthsky_error")) {
