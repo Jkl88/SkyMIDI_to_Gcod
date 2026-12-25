@@ -504,8 +504,6 @@ def _check_track(buf: bytes, deadline: float) -> None:
             mtype = buf[i + 1]
             length, i = _read_vlq(buf, i + 2)
             i += length
-            if mtype == 0x2F:  # конец дорожки
-                return
             running = None
         elif b in (0xF0, 0xF7):  # sysex
             length, i = _read_vlq(buf, i + 1)
@@ -527,6 +525,8 @@ def _check_track(buf: bytes, deadline: float) -> None:
                 i += 1 if (status & 0xF0) in (0xC0, 0xD0) else 2
         if i > len(buf):
             raise ValueError("Обрыв дорожки MIDI")
+        # Проходим весь блок до конца, даже после FF 2F: mido читает дорожку
+        # до границы блока и не останавливается на End of Track.
 
 
 def check_midi_structure(data: bytes, deadline: float) -> None:

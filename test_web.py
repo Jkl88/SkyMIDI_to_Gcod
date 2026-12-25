@@ -2,6 +2,7 @@ import io
 import json
 import os
 import time
+import uuid
 import unittest
 
 try:
@@ -426,3 +427,44 @@ class StorageSafetyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class JobRegistryTests(unittest.TestCase):
+    def setUp(self):
+        web_app._JOBS.clear()
+
+    def tearDown(self):
+        web_app._JOBS.clear()
+
+    def _done(self, owner, age=0.0):
+        jid = uuid.uuid4().hex
+        web_app._JOBS[jid] = {"owner": owner, "status": "done", "progress": 1.0,
+                              "created": time.time() - age, "result": None, "error": None}
+        return jid
+
+    def test_per_client_cap(self):
+        for _ in range(web_app.MAX_JOBS_PER_CLIENT):
+            self._done("a")
+        err = web_app._reserve_job(uuid.uuid4().hex, "a")
+        self.assertEqual(err[1], 429)
+        self.assertIsNone(web_app._reserve_job(uuid.uuid4().hex, "b"))
+
+    def test_global_cap(self):
+        old = web_app.MAX_JOBS
+        web_app.MAX_JOBS = 3
+        try:
+            for i in range(3):
+                self._done(f"c{i}")
+            self.assertEqual(web_app._reserve_job(uuid.uuid4().hex, "d")[1], 503)
+        finally:
+            web_app.MAX_JOBS = old
+
+    def test_finished_jobs_expire_but_running_do_not(self):
+        old_done = self._done("e", age=web_app.FINISHED_JOB_TTL_S + 5)
+        run = uuid.uuid4().hex
+        web_app._JOBS[run] = {"owner": "e", "status": "running", "progress": 0.1,
+                              "created": time.time() - web_app.FINISHED_JOB_TTL_S - 5,
+                              "result": None, "error": None}
+        self.assertIsNone(web_app._reserve_job(uuid.uuid4().hex, "f"))
+        self.assertNotIn(old_done, web_app._JOBS)
+        self.assertIn(run, web_app._JOBS)

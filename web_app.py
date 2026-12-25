@@ -92,6 +92,31 @@ def _work_slot(owner: str):
 # Фоновые задания конвертации: id -> состояние. Только в памяти, истекают по TTL.
 _JOBS: Dict[str, Dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
+# Лимиты реестра: завершённые задания живут недолго, их число ограничено
+MAX_JOBS = 200
+MAX_JOBS_PER_CLIENT = 10
+FINISHED_JOB_TTL_S = 120
+
+
+def _prune_jobs(now: float) -> None:
+    """Вызывать под _JOBS_LOCK: убирает завершённые задания старше FINISHED_JOB_TTL_S."""
+    for job_id in [j for j, v in _JOBS.items()
+                   if v["status"] != "running" and now - v["created"] > FINISHED_JOB_TTL_S]:
+        del _JOBS[job_id]
+
+
+def _reserve_job(job_id: str, owner: str) -> Optional[Tuple[str, int]]:
+    """Регистрирует задание, если есть место. Возвращает ошибку (текст, код) или None."""
+    now = time.time()
+    with _JOBS_LOCK:
+        _prune_jobs(now)
+        if len(_JOBS) >= MAX_JOBS:
+            return "Слишком много заданий, попробуйте позже", 503
+        if sum(1 for v in _JOBS.values() if v["owner"] == owner) >= MAX_JOBS_PER_CLIENT:
+            return "Слишком много заданий от вас, дождитесь готовых", 429
+        _JOBS[job_id] = {"owner": owner, "status": "running", "progress": 0.0,
+                         "created": now, "result": None, "error": None}
+    return None
 # Секрет для хеширования владельцев: ID клиентов в хранилище не видны и не обратимы
 _OWNER_KEY = os.urandom(32)
 # В проде задаётся systemd (StateDirectory). Без переменной берём случайный
@@ -128,6 +153,7 @@ def cleanup_expired() -> int:
     _ensure_dir()
     now = time.time()
     with _JOBS_LOCK:
+        _prune_jobs(now)
         for job_id in [j for j, v in _JOBS.items() if now - v["created"] > FILE_TTL_S]:
             del _JOBS[job_id]
     removed = 0
@@ -424,9 +450,10 @@ def convert():
         return jsonify(error="Не удалось конвертировать файл"), 500
 
     job_id = uuid.uuid4().hex
-    with _JOBS_LOCK:
-        _JOBS[job_id] = {"owner": owner, "status": "running", "progress": 0.0,
-                         "created": time.time(), "result": None, "error": None}
+    busy = _reserve_job(job_id, owner)
+    if busy:
+        _release_work(owner)
+        return jsonify(error=busy[0]), busy[1]
     worker = threading.Thread(target=_run_job, args=(job_id, owner, data, midi_name, cfg), daemon=True)
     try:
         worker.start()

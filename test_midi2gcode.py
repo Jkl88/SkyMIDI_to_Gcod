@@ -97,6 +97,20 @@ class StructureCheckTests(unittest.TestCase):
         mid = parse_midi(self._mk(track), time.monotonic() + 10)
         self.assertEqual(len(mid.tracks), 1)
 
+    def test_bytes_after_end_of_track_checked(self):
+        from midi2gcode import parse_midi
+        # Хвост 0xFF после FF 2F 00: mido читает его до границы блока, значит валидатор
+        # обязан пройти его так же. Длинный VLQ в хвосте должен отклоняться быстро.
+        track = b"\x00\x90\x40\x40\x60\x80\x40\x00\x00\xff\x2f\x00" + b"\xff\xff\xff\xff\x7f" * 2000
+        t0 = time.monotonic()
+        with self.assertRaises(ValueError):
+            parse_midi(self._mk(track), time.monotonic() + 10)
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_empty_track_accepted(self):
+        from midi2gcode import parse_midi
+        parse_midi(self._mk(b""), time.monotonic() + 10)
+
     def test_junk_rejected(self):
         import os
         from midi2gcode import parse_midi
