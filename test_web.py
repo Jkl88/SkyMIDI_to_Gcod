@@ -1,5 +1,7 @@
 import io
 import json
+import os
+import time
 import unittest
 
 try:
@@ -71,12 +73,27 @@ class ConvertBytesTests(unittest.TestCase):
 class WebApiTests(unittest.TestCase):
     def setUp(self):
         web_app.app.config["TESTING"] = True
+        self.tmp = tempfile.mkdtemp()
+        self._old_dir = web_app.DATA_DIR
+        web_app.DATA_DIR = self.tmp
         self.client = web_app.app.test_client()
 
-    def post(self, data=None, config=None, filename="song.mid"):
-        form = {}
-        if data is not None:
-            form["midi"] = (io.BytesIO(data), filename)
+    def tearDown(self):
+        web_app.DATA_DIR = self._old_dir
+
+    def upload(self, data=None, filename="song.mid"):
+        return self.client.post("/api/midi", data={
+            "midi": (io.BytesIO(data if data is not None else midi_bytes([(0.0, 1.0, 69, 0)])), filename),
+        }, content_type="multipart/form-data")
+
+    def convert_by_id(self, midi_id, config=None):
+        form = {"midi_id": midi_id}
+        if config is not None:
+            form["config"] = json.dumps(config)
+        return self.client.post("/api/convert", data=form, content_type="multipart/form-data")
+
+    def convert_inline(self, data, config=None, filename="song.mid"):
+        form = {"midi": (io.BytesIO(data), filename)}
         if config is not None:
             form["config"] = json.dumps(config)
         return self.client.post("/api/convert", data=form, content_type="multipart/form-data")
@@ -93,56 +110,89 @@ class WebApiTests(unittest.TestCase):
         r = self.client.get("/api/defaults")
         self.assertEqual(r.get_json()["feed_max"], Config().feed_max)
 
-    def test_convert_returns_gcode_attachment(self):
-        r = self.post(midi_bytes([(0.0, 1.0, 69, 0)]), filename="my melody.mid")
-        self.assertEqual(r.status_code, 200)
-        self.assertIn('filename="my_melody.gcode"', r.headers["Content-Disposition"])
-        self.assertIn("G1 X", r.get_data(as_text=True))
-        self.assertEqual(r.headers["X-Notes"], "1")
+    def test_upload_then_meta(self):
+        r = self.upload(filename="my melody.mid")
+        self.assertEqual(r.status_code, 201)
+        body = r.get_json()
+        self.assertEqual(body["name"], "my_melody.mid")
+        meta = self.client.get(f"/api/midi/{body['id']}").get_json()
+        self.assertEqual(meta["name"], "my_melody.mid")
 
-    def test_missing_file_is_400(self):
-        r = self.post(config={})
+    def test_upload_rejects_non_midi(self):
+        r = self.upload(data=b"just text")
         self.assertEqual(r.status_code, 400)
 
-    def test_bad_midi_is_400(self):
-        r = self.post(b"junk")
-        self.assertEqual(r.status_code, 400)
-        self.assertIn("error", r.get_json())
+    def test_convert_by_id_then_download_once(self):
+        mid = self.upload().get_json()["id"]
+        r = self.convert_by_id(mid)
+        self.assertEqual(r.status_code, 201)
+        out = r.get_json()
+        self.assertEqual(out["name"], "song.gcode")
+        self.assertEqual(out["stats"]["notes"], 1)
 
-    def test_unknown_parameter_rejected(self):
-        r = self.post(midi_bytes([(0.0, 1.0, 69, 0)]), config={"evil": 1})
+        d = self.client.get(f"/api/gcode/{out['id']}")
+        self.assertEqual(d.status_code, 200)
+        self.assertIn('filename="song.gcode"', d.headers["Content-Disposition"])
+        self.assertIn("G1 X", d.get_data(as_text=True))
+        # после скачивания файл удалён
+        self.assertEqual(self.client.get(f"/api/gcode/{out['id']}").status_code, 404)
+
+    def test_convert_inline_file_still_works(self):
+        r = self.convert_inline(midi_bytes([(0.0, 1.0, 69, 0)]), filename="my melody.mid")
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(r.get_json()["name"], "my_melody.gcode")
+
+    def test_convert_unknown_id_is_400(self):
+        r = self.convert_by_id("0" * 32)
         self.assertEqual(r.status_code, 400)
 
-    def test_bool_field_must_be_bool(self):
-        r = self.post(midi_bytes([(0.0, 1.0, 69, 0)]), config={"home": "yes"})
-        self.assertEqual(r.status_code, 400)
+    def test_invalid_id_format_is_rejected(self):
+        self.assertEqual(self.client.get("/api/midi/..xyz").status_code, 404)
+        self.assertEqual(self.client.get("/api/gcode/not-a-hex-id").status_code, 404)
 
-    def test_number_field_must_be_number(self):
-        r = self.post(midi_bytes([(0.0, 1.0, 69, 0)]), config={"x_max": "80"})
-        self.assertEqual(r.status_code, 400)
+    def test_delete_midi_and_gcode(self):
+        mid = self.upload().get_json()["id"]
+        out = self.convert_by_id(mid).get_json()["id"]
+        self.client.delete(f"/api/midi/{mid}")
+        self.client.delete(f"/api/gcode/{out}")
+        self.assertEqual(self.client.get(f"/api/midi/{mid}").status_code, 404)
+        self.assertEqual(self.client.get(f"/api/gcode/{out}").status_code, 404)
 
-    def test_invalid_table_bounds_rejected(self):
-        r = self.post(midi_bytes([(0.0, 1.0, 69, 0)]), config={"x_min": 100, "x_max": -100})
-        self.assertEqual(r.status_code, 400)
+    def test_expired_files_are_removed(self):
+        mid = self.upload().get_json()["id"]
+        old = time.time() - web_app.FILE_TTL_S - 60
+        for name in os.listdir(self.tmp):
+            os.utime(os.path.join(self.tmp, name), (old, old))
+        # любой запрос к API запускает очистку
+        self.assertEqual(self.client.get(f"/api/midi/{mid}").status_code, 404)
+        self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_stored_files_are_private(self):
+        mid = self.upload().get_json()["id"]
+        mode = os.stat(os.path.join(self.tmp, mid + ".mid")).st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+
+    def test_config_inline_errors_are_400(self):
+        mid = midi_bytes([(0.0, 1.0, 69, 0)])
+        for cfg in ({"evil": 1}, {"home": "yes"}, {"x_max": "80"},
+                    {"x_min": 100, "x_max": -100}, {"feed_max": 10 ** 400}):
+            self.assertEqual(self.convert_inline(mid, config=cfg).status_code, 400, cfg)
 
     def test_non_finite_numbers_rejected(self):
         # json.loads принимает NaN/Infinity: без проверки конвертер зацикливался бы
+        mid = midi_bytes([(0.0, 1.0, 69, 0)])
         for raw in ('{"feed_max": NaN}', '{"feed_min": Infinity}', '{"steps_ab": -Infinity}'):
             r = self.client.post("/api/convert", data={
-                "midi": (io.BytesIO(midi_bytes([(0.0, 1.0, 69, 0)])), "a.mid"),
+                "midi": (io.BytesIO(mid), "a.mid"),
                 "config": raw,
             }, content_type="multipart/form-data")
             self.assertEqual(r.status_code, 400, raw)
-
-    def test_huge_number_rejected(self):
-        r = self.post(midi_bytes([(0.0, 1.0, 69, 0)]), config={"feed_max": 10 ** 400})
-        self.assertEqual(r.status_code, 400)
 
     def test_oversized_upload_is_413(self):
         old = web_app.app.config["MAX_CONTENT_LENGTH"]
         web_app.app.config["MAX_CONTENT_LENGTH"] = 100
         try:
-            r = self.post(b"x" * 1000)
+            r = self.upload(data=b"MThd" + b"x" * 1000)
             self.assertEqual(r.status_code, 413)
         finally:
             web_app.app.config["MAX_CONTENT_LENGTH"] = old

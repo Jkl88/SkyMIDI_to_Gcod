@@ -61,15 +61,17 @@ sudo cp deploy/caddy/midi.conf /etc/caddy/sites/
 sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
 ```
 
-API: `POST /api/convert` (multipart: `midi` — файл, `config` — JSON с параметрами из `Config`). Ответ — `text/plain` с G-code и заголовками `X-Notes`, `X-Lines`, `X-Moves`, `X-Duration`, `X-Low-Max`, `X-Mid-Max`. Ошибки — JSON `{"error": "..."}` с кодом 400/413/500.
+Хранение: загруженные MIDI и готовый G-code лежат во временном каталоге (`SKYMIDI_DATA_DIR`, на сервере `/var/lib/skymidi`) под случайными ID. Файлы старше 30 минут удаляются при каждом запросе к API, G-code удаляется сразу после скачивания.
 
-Выберите MIDI-файл, укажите путь для `.gcode` и нажмите «Конвертировать». Затем загрузите файл на принтер как обычную печать.
+API:
 
-Тесты:
+- `POST /api/midi` — загрузка MIDI (multipart `midi`), ответ `{id, name, size}`
+- `GET /api/midi/<id>` — метаданные, 404 если файл истёк
+- `POST /api/convert` — поля `midi_id` (или файл `midi`) и `config` (JSON с параметрами `Config`), ответ `{id, name, stats}`
+- `GET /api/gcode/<id>` — скачивание G-code, файл удаляется с сервера
+- `DELETE /api/midi/<id>`, `DELETE /api/gcode/<id>` — удаление вручную
 
-```
-python -m unittest test_midi2gcode -v
-```
+Ошибки — JSON `{"error": "..."}` с кодами 400/404/413/503/500.
 
 ## Ограничения и лимиты (настраиваются в GUI)
 

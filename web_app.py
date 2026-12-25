@@ -1,9 +1,11 @@
 """Веб-интерфейс: MIDI -> G-code для Flashforge Adventurer 5M (Z-Mod).
 
 Запуск для разработки:  python web_app.py  (порт 8000)
-Продакшн:               gunicorn -b 0.0.0.0:8000 web_app:app
+Продакшн:               waitress (см. deploy/skymidi.service)
 
-Файлы не сохраняются на диск: MIDI читается из памяти, G-code уходит клиенту.
+Хранение: загруженные MIDI и готовый G-code лежат во временном каталоге
+SKYMIDI_DATA_DIR со случайными ID. Файлы старше TTL (30 мин) удаляются при
+каждом запросе к API; G-code удаляется сразу после скачивания.
 """
 
 from __future__ import annotations
@@ -12,17 +14,31 @@ import dataclasses
 import json
 import math
 import os
-from typing import Any, Dict
+import re
+import tempfile
+import time
+import uuid
+from typing import Any, Dict, Optional, Tuple
 
 from flask import Flask, Response, jsonify, request, send_from_directory
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from midi2gcode import Config, convert_bytes
+from midi2gcode import Config, Stats, convert_bytes
 
-STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(BASE_DIR, "web")
 
-# Лимит загрузки MIDI, байт. Типичный MIDI весит десятки КБ.
+# Лимит загрузки MIDI, байт. Типичный MIDI весит единицы-десятки КБ.
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", 256 * 1024))
+# Файлы старше этого возраста (с) удаляются
+FILE_TTL_S = int(os.environ.get("SKYMIDI_TTL_S", 30 * 60))
+# Общий предел хранимых файлов: защита диска от заполнения
+MAX_STORED_FILES = int(os.environ.get("SKYMIDI_MAX_FILES", 500))
+DATA_DIR = os.environ.get(
+    "SKYMIDI_DATA_DIR", os.path.join(tempfile.gettempdir(), "skymidi")
+)
+
+_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
@@ -30,7 +46,79 @@ app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
 _FIELDS = {f.name: f for f in dataclasses.fields(Config)}
 
 
-def config_from_form(raw: str | None) -> Config:
+# ---------- Хранилище ----------
+
+def _ensure_dir() -> None:
+    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+
+
+def cleanup_expired() -> int:
+    """Удаляет файлы старше FILE_TTL_S. Возвращает число удалённых."""
+    _ensure_dir()
+    now = time.time()
+    removed = 0
+    for name in os.listdir(DATA_DIR):
+        path = os.path.join(DATA_DIR, name)
+        try:
+            if now - os.path.getmtime(path) > FILE_TTL_S:
+                os.remove(path)
+                removed += 1
+        except FileNotFoundError:
+            pass  # уже удалён параллельным запросом
+    return removed
+
+
+def _stored_count() -> int:
+    _ensure_dir()
+    return len(os.listdir(DATA_DIR))
+
+
+def _valid_id(item_id: str) -> bool:
+    return bool(_ID_RE.match(item_id))
+
+
+def _write_private(path: str, data: bytes) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
+def _write_meta(item_id: str, meta: Dict[str, Any]) -> None:
+    _write_private(os.path.join(DATA_DIR, item_id + ".json"),
+                   json.dumps(meta, ensure_ascii=False).encode("utf-8"))
+
+
+def _read_meta(item_id: str) -> Optional[Dict[str, Any]]:
+    try:
+        with open(os.path.join(DATA_DIR, item_id + ".json"), "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def _remove_item(item_id: str, ext: str) -> None:
+    for suffix in (ext, ".json"):
+        try:
+            os.remove(os.path.join(DATA_DIR, item_id + suffix))
+        except FileNotFoundError:
+            pass
+
+
+def _safe_name(raw: str, fallback: str = "melody") -> str:
+    base = os.path.splitext(os.path.basename(raw or ""))[0]
+    cleaned = "".join(c if c.isalnum() or c in "-_" else "_" for c in base)
+    return cleaned[:80] or fallback
+
+
+@app.before_request
+def _before():
+    if request.path.startswith("/api/"):
+        cleanup_expired()
+
+
+# ---------- Параметры ----------
+
+def config_from_form(raw: Optional[str]) -> Config:
     """Собирает Config из JSON-строки формы, отбрасывая неизвестные поля."""
     if not raw:
         return Config()
@@ -65,6 +153,8 @@ def config_from_form(raw: str | None) -> Config:
     return cfg
 
 
+# ---------- Страницы и служебное ----------
+
 @app.errorhandler(RequestEntityTooLarge)
 def _too_large(_exc):
     return jsonify(error=f"Файл больше {MAX_UPLOAD_BYTES // 1024} КБ"), 413
@@ -85,39 +175,117 @@ def healthz():
     return jsonify(status="ok")
 
 
-@app.post("/api/convert")
-def convert():
+@app.get("/api/defaults")
+def defaults():
+    return jsonify(dataclasses.asdict(Config()))
+
+
+# ---------- MIDI ----------
+
+@app.post("/api/midi")
+def upload_midi():
     upload = request.files.get("midi")
     if upload is None or not upload.filename:
         return jsonify(error="Выберите MIDI-файл"), 400
+    data = upload.read()
+    if not data.startswith(b"MThd"):
+        return jsonify(error="Файл не похож на MIDI"), 400
+    if _stored_count() >= MAX_STORED_FILES:
+        return jsonify(error="Сервер занят, попробуйте через несколько минут"), 503
+
+    item_id = uuid.uuid4().hex
+    name = _safe_name(upload.filename, "midi") + ".mid"
+    _write_private(os.path.join(DATA_DIR, item_id + ".mid"), data)
+    _write_meta(item_id, {"name": name, "size": len(data), "created": time.time()})
+    return jsonify(id=item_id, name=name, size=len(data)), 201
+
+
+@app.get("/api/midi/<item_id>")
+def get_midi(item_id: str):
+    meta = _read_meta(item_id) if _valid_id(item_id) else None
+    if meta is None or not os.path.exists(os.path.join(DATA_DIR, item_id + ".mid")):
+        return jsonify(error="Файл не найден или истёк"), 404
+    return jsonify(id=item_id, name=meta["name"], size=meta["size"])
+
+
+@app.delete("/api/midi/<item_id>")
+def delete_midi(item_id: str):
+    if _valid_id(item_id):
+        _remove_item(item_id, ".mid")
+    return jsonify(ok=True)
+
+
+# ---------- Конвертация и скачивание ----------
+
+def _load_midi(item_id: str) -> Tuple[bytes, str]:
+    """Возвращает (данные, имя) загруженного ранее MIDI."""
+    meta = _read_meta(item_id) if _valid_id(item_id) else None
+    path = os.path.join(DATA_DIR, item_id + ".mid")
+    if meta is None or not os.path.exists(path):
+        raise ValueError("Файл не найден или истёк. Загрузите MIDI заново.")
+    with open(path, "rb") as f:
+        return f.read(), meta["name"]
+
+
+def _stats_dict(stats: Stats) -> Dict[str, Any]:
+    return {
+        "notes": stats.notes,
+        "lines": stats.lines,
+        "moves": stats.moves,
+        "duration": round(stats.duration, 1),
+        "low_max": stats.low_max,
+        "mid_max": stats.mid_max,
+    }
+
+
+@app.post("/api/convert")
+def convert():
     try:
         cfg = config_from_form(request.form.get("config"))
-        gcode, stats = convert_bytes(upload.read(), cfg)
+        midi_id = request.form.get("midi_id")
+        if midi_id:
+            data, midi_name = _load_midi(midi_id)
+        else:
+            upload = request.files.get("midi")
+            if upload is None or not upload.filename:
+                return jsonify(error="Выберите MIDI-файл"), 400
+            data, midi_name = upload.read(), upload.filename
+        gcode, stats = convert_bytes(data, cfg)
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     except Exception:  # noqa: BLE001 - не отдаём клиенту внутренности
         app.logger.exception("Ошибка конвертации")
         return jsonify(error="Не удалось конвертировать файл"), 500
 
-    base = os.path.splitext(os.path.basename(upload.filename))[0] or "melody"
-    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in base)
-    resp = Response(gcode, mimetype="text/plain")
-    resp.headers["Content-Disposition"] = f'attachment; filename="{safe}.gcode"'
-    resp.headers["X-Notes"] = str(stats.notes)
-    resp.headers["X-Lines"] = str(stats.lines)
-    resp.headers["X-Moves"] = str(stats.moves)
-    resp.headers["X-Duration"] = f"{stats.duration:.1f}"
-    resp.headers["X-Low-Max"] = str(stats.low_max)
-    resp.headers["X-Mid-Max"] = str(stats.mid_max)
-    resp.headers["Access-Control-Expose-Headers"] = (
-        "X-Notes, X-Lines, X-Moves, X-Duration, X-Low-Max, X-Mid-Max, Content-Disposition"
-    )
+    if _stored_count() >= MAX_STORED_FILES:
+        return jsonify(error="Сервер занят, попробуйте через несколько минут"), 503
+    gid = uuid.uuid4().hex
+    out_name = _safe_name(midi_name) + ".gcode"
+    _write_private(os.path.join(DATA_DIR, gid + ".gcode"), gcode.encode("ascii"))
+    _write_meta(gid, {"name": out_name, "created": time.time()})
+    return jsonify(id=gid, name=out_name, stats=_stats_dict(stats)), 201
+
+
+@app.get("/api/gcode/<item_id>")
+def download_gcode(item_id: str):
+    """Отдаёт G-code и сразу удаляет его с сервера."""
+    meta = _read_meta(item_id) if _valid_id(item_id) else None
+    path = os.path.join(DATA_DIR, item_id + ".gcode")
+    if meta is None or not os.path.exists(path):
+        return jsonify(error="Файл не найден или истёк"), 404
+    with open(path, "rb") as f:
+        body = f.read()
+    _remove_item(item_id, ".gcode")
+    resp = Response(body, mimetype="text/plain")
+    resp.headers["Content-Disposition"] = f'attachment; filename="{meta["name"]}"'
     return resp
 
 
-@app.get("/api/defaults")
-def defaults():
-    return jsonify(dataclasses.asdict(Config()))
+@app.delete("/api/gcode/<item_id>")
+def delete_gcode(item_id: str):
+    if _valid_id(item_id):
+        _remove_item(item_id, ".gcode")
+    return jsonify(ok=True)
 
 
 if __name__ == "__main__":

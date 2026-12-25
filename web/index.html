@@ -19,7 +19,7 @@
           <p class="subtitle">Конвертор MIDI в G-код для станков с ЧПУ</p>
         </div>
       </div>
-      <div class="status-pill" id="topStatus"><span class="dot"></span>Готов к работе</div>
+      <div class="status-pill" id="topStatus"><span class="dot"></span><span>Готов к работе</span></div>
     </header>
 
     <div class="layout">
@@ -27,6 +27,10 @@
         <button class="nav-btn active" data-tab="converter">
           <svg viewBox="0 0 24 24" width="22" height="22"><path d="M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-4v-6h-6v6H5a1 1 0 0 1-1-1z" fill="currentColor"/></svg>
           <span>Конвертер</span>
+        </button>
+        <button class="nav-btn" data-tab="files">
+          <svg viewBox="0 0 24 24" width="22" height="22"><path d="M9 18V5l11-2v13" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="6" cy="18" r="3" fill="currentColor"/><circle cx="17" cy="16" r="3" fill="currentColor"/></svg>
+          <span>MIDI-файлы</span>
         </button>
         <button class="nav-btn" data-tab="about">
           <svg viewBox="0 0 24 24" width="22" height="22"><path d="M6 3h8l5 5v13H6zM14 3v5h5" fill="none" stroke="currentColor" stroke-width="2"/></svg>
@@ -42,56 +46,74 @@
       <main class="content">
         <!-- Конвертер -->
         <section class="tab active" id="tab-converter">
-          <form id="form" novalidate>
-            <div class="card">
-              <div class="card-head">
-                <span class="card-icon">📁</span>
-                <h2>Файлы</h2>
-              </div>
-              <div class="file-row">
-                <label class="field-label" for="midiInput">MIDI:</label>
-                <div class="drop" id="drop">
-                  <span id="fileName" class="placeholder">Выберите MIDI файл…</span>
+          <div class="conv-grid">
+            <div class="conv-main">
+              <div class="card">
+                <div class="card-head">
+                  <span class="card-icon" aria-hidden="true">📁</span>
+                  <h2>Файлы</h2>
                 </div>
-                <label class="btn btn-primary" for="midiInput">Выбрать…</label>
-                <input type="file" id="midiInput" accept=".mid,.midi,audio/midi" hidden>
-              </div>
-              <div class="file-row">
-                <span class="field-label">G-code:</span>
-                <div class="drop out" id="outName"><span class="placeholder">—</span></div>
-              </div>
-            </div>
-
-            <div class="card">
-              <div class="card-head">
-                <span class="card-icon">⚙</span>
-                <h2>Параметры стола, скорости и звука</h2>
-                <button type="button" class="btn btn-ghost" id="resetBtn">Сбросить</button>
-              </div>
-              <div class="params" id="params"></div>
-            </div>
-
-            <div class="card">
-              <div class="card-head">
-                <span class="card-icon">🎚</span>
-                <h2>Опции</h2>
-              </div>
-              <div class="options" id="options"></div>
-            </div>
-
-            <div class="actions">
-              <button type="submit" class="btn btn-convert" id="convertBtn">
-                <span>Конвертировать</span>
-              </button>
-              <div class="result" id="result" role="status" aria-live="polite">
-                <span class="result-icon" id="resultIcon">✓</span>
-                <div>
-                  <strong id="resultTitle">Готово к работе</strong>
-                  <div class="muted" id="resultText">Выберите файлы и параметры</div>
+                <div class="file-row">
+                  <span class="field-label">MIDI:</span>
+                  <div class="drop" id="midiField"><span class="placeholder">Выберите MIDI файл…</span></div>
+                  <button type="button" class="btn btn-primary" id="pickBtn">Выбрать…</button>
+                  <input type="file" id="midiInput" accept=".mid,.midi,audio/midi" hidden>
+                </div>
+                <div class="file-row" id="gcodeRow">
+                  <span class="field-label">G-code:</span>
+                  <div class="drop out" id="gcodeField"><span class="placeholder">—</span></div>
+                  <span></span>
                 </div>
               </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <span class="card-icon" aria-hidden="true">⚙</span>
+                  <h2>Параметры стола, скорости и звука</h2>
+                  <button type="button" class="btn btn-ghost" id="resetBtn">Сбросить</button>
+                </div>
+                <div class="params" id="params"></div>
+              </div>
+
+              <div class="card options-card">
+                <div class="card-head">
+                  <span class="card-icon" aria-hidden="true">🎚</span>
+                  <h2>Опции</h2>
+                </div>
+                <div class="options-row">
+                  <div class="options" id="options"></div>
+                  <div class="eq" aria-hidden="true" id="eq"></div>
+                </div>
+              </div>
+
+              <div class="actions">
+                <button type="button" class="btn btn-convert" id="actionBtn">Конвертировать</button>
+                <p class="message" id="message" role="status" aria-live="polite" hidden></p>
+              </div>
             </div>
-          </form>
+
+            <aside class="conv-aside">
+              <img class="printer" src="/assets/printer.webp" alt="Станок с ЧПУ выгравировывает нотную головку" width="1536" height="1024">
+            </aside>
+          </div>
+        </section>
+
+        <!-- MIDI-файлы -->
+        <section class="tab" id="tab-files">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-icon" aria-hidden="true">🎵</span>
+              <h2>Загруженные MIDI</h2>
+            </div>
+            <div class="upload" id="uploadZone">
+              <p>Перетащите MIDI сюда или</p>
+              <button type="button" class="btn btn-primary" id="uploadBtn">Выбрать файл…</button>
+              <input type="file" id="uploadInput" accept=".mid,.midi,audio/midi" hidden>
+            </div>
+            <p class="muted small">Файлы хранятся на сервере 30 минут и удаляются автоматически. Список виден только в этом браузере.</p>
+            <ul class="midi-list" id="midiList"></ul>
+            <p class="muted" id="midiEmpty">Пока нет загруженных файлов.</p>
+          </div>
         </section>
 
         <!-- О проекте -->
@@ -112,9 +134,9 @@
             <h2>Справка</h2>
             <h3>Как пользоваться</h3>
             <ol>
-              <li>Выберите MIDI-файл (до 256 КБ).</li>
-              <li>Проверьте параметры стола и скорости. Значения по умолчанию подходят для Adventurer 5M.</li>
-              <li>Нажмите «Конвертировать» — G-code скачается автоматически.</li>
+              <li>Выберите MIDI-файл на вкладке «Конвертер» или загрузите его во вкладке «MIDI-файлы» (до 256 КБ).</li>
+              <li>Проверьте параметры стола и скорости. Значения по умолчанию подходят для Adventurer 5M. Нажмите «?» рядом с параметром, чтобы увидеть пояснение.</li>
+              <li>Нажмите «Конвертировать», затем «Скачать G-code». После скачивания файл удаляется с сервера.</li>
               <li>Загрузите файл на принтер как обычную печать.</li>
             </ol>
             <h3>Важно</h3>
@@ -123,13 +145,19 @@
               <li>Скорость X/Y: 5000–15000 мм/мин. Лимит A/B — 250 мм/с (<code>max_velocity</code>).</li>
               <li>Тихий режим: если печать остановлена кнопкой «Стоп» в середине мелодии, выполните <code>FIRMWARE_RESTART</code> или <code>SET_TMC_FIELD ... VALUE=0</code>.</li>
               <li>Ударные (канал 10) по умолчанию пропускаются.</li>
+              <li>MIDI и G-code хранятся на сервере не дольше 30 минут.</li>
             </ul>
           </div>
         </section>
       </main>
     </div>
+
+    <footer class="footer">
+      <img src="/assets/bar.jpg" alt="MIDI → G-code Converter · Современный инструмент для вашего ЧПУ · Сделано с любовью для творчества" width="782" height="97">
+    </footer>
   </div>
 
+  <div class="tip" id="tip" role="tooltip" hidden></div>
   <script src="/app.js"></script>
 </body>
 </html>
