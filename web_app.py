@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 from typing import Any, Dict
 
@@ -52,7 +53,13 @@ def config_from_form(raw: str | None) -> Config:
         else:
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError(f"Параметр {name} должен быть числом")
-            values[name] = float(value)
+            try:
+                num = float(value)
+            except OverflowError as exc:
+                raise ValueError(f"Параметр {name} слишком большой") from exc
+            if not math.isfinite(num):
+                raise ValueError(f"Параметр {name} должен быть конечным числом")
+            values[name] = num
     cfg = Config(**values)
     cfg.validate()
     return cfg

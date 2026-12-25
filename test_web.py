@@ -23,6 +23,21 @@ def midi_bytes(notes):
         return f.read()
 
 
+class LimitTests(unittest.TestCase):
+    def test_too_long_melody_rejected(self):
+        # одна нота почти на час: за пределом MAX_DURATION_S
+        with self.assertRaises(ValueError):
+            convert_bytes(midi_bytes([(0.0, 3600.0, 69, 0)]))
+
+    def test_tiny_axis_span_rejected(self):
+        with self.assertRaises(ValueError):
+            Config(x_min=-1, x_max=1).validate()
+
+    def test_absurd_steps_rejected(self):
+        with self.assertRaises(ValueError):
+            Config(steps_ab=1e12).validate()
+
+
 class ConvertBytesTests(unittest.TestCase):
     def test_matches_file_conversion(self):
         notes = [(0.0, 1.0, 69, 0), (0.5, 1.5, 72, 0)]
@@ -96,6 +111,19 @@ class WebApiTests(unittest.TestCase):
 
     def test_invalid_table_bounds_rejected(self):
         r = self.post(midi_bytes([(0.0, 1.0, 69, 0)]), config={"x_min": 100, "x_max": -100})
+        self.assertEqual(r.status_code, 400)
+
+    def test_non_finite_numbers_rejected(self):
+        # json.loads принимает NaN/Infinity: без проверки конвертер зацикливался бы
+        for raw in ('{"feed_max": NaN}', '{"feed_min": Infinity}', '{"steps_ab": -Infinity}'):
+            r = self.client.post("/api/convert", data={
+                "midi": (io.BytesIO(midi_bytes([(0.0, 1.0, 69, 0)])), "a.mid"),
+                "config": raw,
+            }, content_type="multipart/form-data")
+            self.assertEqual(r.status_code, 400, raw)
+
+    def test_huge_number_rejected(self):
+        r = self.post(midi_bytes([(0.0, 1.0, 69, 0)]), config={"feed_max": 10 ** 400})
         self.assertEqual(r.status_code, 400)
 
     def test_oversized_upload_is_413(self):

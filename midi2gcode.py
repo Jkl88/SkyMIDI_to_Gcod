@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import math
 from dataclasses import dataclass
@@ -23,6 +24,11 @@ from typing import Dict, List, Optional, Tuple
 import mido
 
 Point = Tuple[float, float, float, float]  # (время с, x, y, z)
+
+# Защитные лимиты: на сервере конвертация не должна уходить в бесконечную работу
+MAX_EVENTS = 200_000       # событий note_on/note_off
+MAX_DURATION_S = 30 * 60   # длительность мелодии, с
+MAX_POINTS = 1_000_000     # точек траектории (строк G-code)
 
 
 @dataclass
@@ -60,6 +66,18 @@ class Config:
     home: bool = True
 
     def validate(self) -> None:
+        for f in dataclasses.fields(self):
+            v = getattr(self, f.name)
+            if isinstance(v, float) and not math.isfinite(v):
+                raise ValueError(f"Параметр {f.name} должен быть конечным числом")
+        if not (0 < self.steps_ab <= 10_000 and 0 < self.steps_z <= 10_000):
+            raise ValueError("Шагов на мм: допустимо от 0 до 10000")
+        if not (0 < self.freq_min <= self.freq_max <= 100_000):
+            raise ValueError("Частота Z: допустимо от 0 до 100000 Гц")
+        if not (0 < self.max_xy_speed <= 1000 and 0 < self.max_z_speed <= 1000):
+            raise ValueError("Лимиты скорости: допустимо от 0 до 1000 мм/с")
+        if self.feed_max > 100_000:
+            raise ValueError("Скорость X/Y (feed_max) не может быть больше 100000 мм/мин")
         if min(self.steps_ab, self.steps_z) <= 0:
             raise ValueError("Шагов на мм должно быть больше 0")
         if min(self.max_xy_speed, self.max_z_speed) <= 0:
@@ -78,6 +96,8 @@ class Config:
         for axis, c, lo, hi in checks:
             if not lo < hi:
                 raise ValueError(f"Границы оси {axis}: минимум должен быть меньше максимума")
+            if hi - lo < 10:
+                raise ValueError(f"Границы оси {axis}: диапазон должен быть не меньше 10 мм")
             if not lo <= c <= hi:
                 raise ValueError(f"Центр по оси {axis} вне границ стола")
 
@@ -226,6 +246,8 @@ class _Motion:
             self.dz = _sgn(self.vz)
 
     def _record(self) -> None:
+        if len(self.points) > MAX_POINTS:
+            raise ValueError("Траектория слишком длинная для конвертации")
         point = (self.now, self.x, self.y, self.z)
         if self.points and abs(self.points[-1][0] - self.now) < 1e-12:
             self.points[-1] = point
@@ -282,6 +304,10 @@ def read_events(source, cfg: Config) -> Tuple[List[tuple], int]:
             events.append((t, "on", msg.note, msg.channel))
         elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
             events.append((t, "off", msg.note, msg.channel))
+        if t > MAX_DURATION_S:
+            raise ValueError(f"Мелодия длиннее {MAX_DURATION_S // 60} минут")
+        if len(events) > MAX_EVENTS:
+            raise ValueError(f"Слишком много нот в файле (максимум {MAX_EVENTS} событий)")
     notes = sum(1 for e in events if e[1] == "on")
     return events, notes
 
