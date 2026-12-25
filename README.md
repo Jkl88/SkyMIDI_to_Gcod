@@ -32,9 +32,33 @@ pip install -r requirements.txt
 
 ## Запуск
 
+Настольная версия:
+
 ```
 python gui.py
 ```
+
+### Веб-версия (midi.skykraft.su)
+
+Тот же конвертер (`midi2gcode.py`) за веб-интерфейсом на Flask. Файлы не сохраняются на диск: MIDI читается из памяти, G-code отдаётся браузеру как скачивание.
+
+Локальный запуск:
+
+```
+pip install -r requirements-web.txt
+python web_app.py          # http://127.0.0.1:8000
+```
+
+Продакшн (Docker):
+
+```
+docker build -t skymidi-web .
+docker run -d -p 127.0.0.1:8000:8000 --restart unless-stopped skymidi-web
+```
+
+Или через `deploy/docker-compose.yml`. Перед сервером на `midi.skykraft.su` — `deploy/midi.skykraft.su.conf` (Nginx, HTTPS, лимит загрузки 2 МБ).
+
+API: `POST /api/convert` (multipart: `midi` — файл, `config` — JSON с параметрами из `Config`). Ответ — `text/plain` с G-code и заголовками `X-Notes`, `X-Lines`, `X-Moves`, `X-Duration`, `X-Low-Max`, `X-Mid-Max`. Ошибки — JSON `{"error": "..."}` с кодом 400/413/500.
 
 Выберите MIDI-файл, укажите путь для `.gcode` и нажмите «Конвертировать». Затем загрузите файл на принтер как обычную печать.
 

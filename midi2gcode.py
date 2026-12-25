@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import io
 import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -265,11 +266,15 @@ class _Motion:
         self.vz = self.dz * mz
 
 
-def read_events(path: str, cfg: Config) -> Tuple[List[tuple], int]:
-    """Возвращает список (время, 'on'|'off', нота, канал) и число нот."""
+def read_events(source, cfg: Config) -> Tuple[List[tuple], int]:
+    """Возвращает список (время, 'on'|'off', нота, канал) и число нот.
+
+    source: путь к файлу или объект mido.MidiFile.
+    """
     events: List[tuple] = []
     t = 0.0
-    for msg in mido.MidiFile(path):
+    mid = source if isinstance(source, mido.MidiFile) else mido.MidiFile(source)
+    for msg in mid:
         t += msg.time  # время в секундах, mido учитывает темп
         if cfg.skip_drums and getattr(msg, "channel", None) == 9:
             continue
@@ -336,18 +341,34 @@ def build_gcode(points: List[Point], cfg: Config) -> List[str]:
     return lines
 
 
-def convert_file(in_path: str, out_path: str, cfg: Optional[Config] = None) -> Stats:
+def _convert(source, cfg: Optional[Config]) -> Tuple[List[str], Stats]:
     cfg = cfg or Config()
     cfg.validate()
-    events, notes = read_events(in_path, cfg)
+    events, notes = read_events(source, cfg)
     if not events:
         raise ValueError("В MIDI-файле нет нот (с учётом фильтра ударных)")
     pitches = [e[2] for e in events if e[1] == "on"]
     low_max, mid_max = note_bands(pitches)
     points = simulate(events, cfg)
     lines = build_gcode(points, cfg)
+    moves = sum(1 for line in lines if line.startswith("G1 X"))
+    stats = Stats(lines=len(lines), moves=moves, duration=points[-1][0], notes=notes,
+                  low_max=low_max, mid_max=mid_max)
+    return lines, stats
+
+
+def convert_file(in_path: str, out_path: str, cfg: Optional[Config] = None) -> Stats:
+    lines, stats = _convert(in_path, cfg)
     with open(out_path, "w", encoding="ascii", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
-    moves = sum(1 for line in lines if line.startswith("G1 X"))
-    return Stats(lines=len(lines), moves=moves, duration=points[-1][0], notes=notes,
-                 low_max=low_max, mid_max=mid_max)
+    return stats
+
+
+def convert_bytes(data: bytes, cfg: Optional[Config] = None) -> Tuple[str, Stats]:
+    """Конвертирует содержимое MIDI-файла в текст G-code без записи на диск."""
+    try:
+        mid = mido.MidiFile(file=io.BytesIO(data))
+    except (OSError, EOFError, ValueError, KeyError, IndexError) as exc:
+        raise ValueError(f"Не удалось разобрать MIDI-файл: {exc}") from exc
+    lines, stats = _convert(mid, cfg)
+    return "\n".join(lines) + "\n", stats

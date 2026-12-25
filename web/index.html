@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MIDI → G-code · Конвертер для ЧПУ</title>
+  <meta name="description" content="Конвертер MIDI в G-code: заставьте шаговые моторы 3D-принтера Flashforge Adventurer 5M (Z-Mod) играть мелодию.">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="28" height="28"><path d="M4 14v-4M8 18V6M12 15V9M16 20V4M20 13v-2" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+        </div>
+        <div>
+          <h1 class="title">MIDI <span class="arrow">→</span> <span class="accent">G-code</span></h1>
+          <p class="subtitle">Конвертор MIDI в G-код для станков с ЧПУ</p>
+        </div>
+      </div>
+      <div class="status-pill" id="topStatus"><span class="dot"></span>Готов к работе</div>
+    </header>
+
+    <div class="layout">
+      <nav class="sidebar" aria-label="Разделы">
+        <button class="nav-btn active" data-tab="converter">
+          <svg viewBox="0 0 24 24" width="22" height="22"><path d="M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-4v-6h-6v6H5a1 1 0 0 1-1-1z" fill="currentColor"/></svg>
+          <span>Конвертер</span>
+        </button>
+        <button class="nav-btn" data-tab="about">
+          <svg viewBox="0 0 24 24" width="22" height="22"><path d="M6 3h8l5 5v13H6zM14 3v5h5" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+          <span>О проекте</span>
+        </button>
+        <button class="nav-btn" data-tab="help">
+          <svg viewBox="0 0 24 24" width="22" height="22"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v6M12 7.5v.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+          <span>Справка</span>
+        </button>
+        <div class="sidebar-bars" aria-hidden="true"></div>
+      </nav>
+
+      <main class="content">
+        <!-- Конвертер -->
+        <section class="tab active" id="tab-converter">
+          <form id="form" novalidate>
+            <div class="card">
+              <div class="card-head">
+                <span class="card-icon">📁</span>
+                <h2>Файлы</h2>
+              </div>
+              <div class="file-row">
+                <label class="field-label" for="midiInput">MIDI:</label>
+                <div class="drop" id="drop">
+                  <span id="fileName" class="placeholder">Выберите MIDI файл…</span>
+                </div>
+                <label class="btn btn-primary" for="midiInput">Выбрать…</label>
+                <input type="file" id="midiInput" accept=".mid,.midi,audio/midi" hidden>
+              </div>
+              <div class="file-row">
+                <span class="field-label">G-code:</span>
+                <div class="drop out" id="outName"><span class="placeholder">—</span></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <span class="card-icon">⚙</span>
+                <h2>Параметры стола, скорости и звука</h2>
+                <button type="button" class="btn btn-ghost" id="resetBtn">Сбросить</button>
+              </div>
+              <div class="params" id="params"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <span class="card-icon">🎚</span>
+                <h2>Опции</h2>
+              </div>
+              <div class="options" id="options"></div>
+            </div>
+
+            <div class="actions">
+              <button type="submit" class="btn btn-convert" id="convertBtn">
+                <span>Конвертировать</span>
+              </button>
+              <div class="result" id="result" role="status" aria-live="polite">
+                <span class="result-icon" id="resultIcon">✓</span>
+                <div>
+                  <strong id="resultTitle">Готово к работе</strong>
+                  <div class="muted" id="resultText">Выберите файлы и параметры</div>
+                </div>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <!-- О проекте -->
+        <section class="tab" id="tab-about">
+          <div class="card prose">
+            <h2>О проекте</h2>
+            <p>Конвертер превращает MIDI-файл в G-code, который заставляет шаговые моторы принтера играть мелодию.
+               Звук даёт мотор: его тон равен частоте шагов. Нота задаёт постоянную скорость движения, а не колебание.</p>
+            <p>Моторы CoreXY: A = X+Y, B = X−Y. Ноты распределяются по моторам по числу одновременно звучащих нот:
+               одна нота — X, две — A и B, три и больше — A, B и Z (стол, басы).</p>
+            <p>Исходный код открыт. Настольная версия (<code>gui.py</code>) работает без интернета.</p>
+          </div>
+        </section>
+
+        <!-- Справка -->
+        <section class="tab" id="tab-help">
+          <div class="card prose">
+            <h2>Справка</h2>
+            <h3>Как пользоваться</h3>
+            <ol>
+              <li>Выберите MIDI-файл (до 2 МБ).</li>
+              <li>Проверьте параметры стола и скорости. Значения по умолчанию подходят для Adventurer 5M.</li>
+              <li>Нажмите «Конвертировать» — G-code скачается автоматически.</li>
+              <li>Загрузите файл на принтер как обычную печать.</li>
+            </ol>
+            <h3>Важно</h3>
+            <ul>
+              <li>Проверьте <code>position_min</code> / <code>position_max</code> в <code>printer.cfg</code>: координаты стола симметричны относительно 0/0.</li>
+              <li>Скорость X/Y: 5000–15000 мм/мин. Лимит A/B — 250 мм/с (<code>max_velocity</code>).</li>
+              <li>Тихий режим: если печать остановлена кнопкой «Стоп» в середине мелодии, выполните <code>FIRMWARE_RESTART</code> или <code>SET_TMC_FIELD ... VALUE=0</code>.</li>
+              <li>Ударные (канал 10) по умолчанию пропускаются.</li>
+            </ul>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

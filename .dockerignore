@@ -1,0 +1,15 @@
+.git
+.github
+release
+samples
+build
+dist
+__pycache__
+*.pyc
+*.gcode
+*.png
+*.pdf
+*.exe
+gui.py
+build_exe.bat
+test_*.py
